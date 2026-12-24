@@ -4,7 +4,7 @@
 
 ## Getting the code running
 
-From a clone, with [Bun](https://bun.sh) 1.4+ and Node.js 22+ on `PATH`:
+From a clone, with [Bun](https://bun.sh) 1.5+ (CI lints and typechecks with the version in `.bun-version`) and Node.js 22+ on `PATH`:
 
 ```sh
 bun install --frozen-lockfile

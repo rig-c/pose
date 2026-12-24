@@ -151,8 +151,8 @@ into named failures.
 
 | Command | Checks |
 | --- | --- |
-| `bun run typecheck` | `tsc --noEmit`, strict, over `cli.ts`, `src`, `test`, `scripts`, `tools` |
-| `bun run lint` | one rule: `@typescript-eslint/no-explicit-any` as an error |
+| `bun run typecheck` | TypeScript 7 `tsc --noEmit`, strict, over `cli.ts`, `src`, `test`, `scripts`, `tools` |
+| `bun run lint` | `bun lint` (Bun 1.5+, `scripts/bun.sh`), one rule from `bunfig.toml`: `@typescript-eslint/no-explicit-any` as an error |
 | `bun test` | the unit tests, each check's planted failure beside its control, the synthetic-pose retarget and its mutant |
 | `npm pack --dry-run` | what the package ships; no document keeps that list by hand |
 

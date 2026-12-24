@@ -1,5 +1,5 @@
 /** Source-only planning and preservation checks; never executes test modules. */
-import ts from 'typescript';
+import ts from 'typescript-api';
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
