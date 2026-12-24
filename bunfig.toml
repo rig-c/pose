@@ -1,0 +1,22 @@
+# The lint gate (`bun run lint`). It needs Bun 1.5.
+# One rule, on purpose: no `any`, no `as any`. A rule only a reader enforces is a convention; this makes it a gate.
+# Add rules when somebody is prepared to fix what they find.
+
+[lint]
+ignorePatterns = [
+  # `.claude/` holds agent worktrees nested inside a checkout: other branches' whole trees, which are not this tree and must not judge it.
+  "/.claude/",
+]
+
+# Only the rule in the override below runs: every Bun default rule goes off.
+[lint.rules]
+"eslint/*" = "off"
+"@typescript-eslint/*" = "off"
+"bun:test/*" = "off"
+"react/jsx-uses-react" = "off"
+
+[[lint.overrides]]
+files = ["**/*.ts"]
+
+[lint.overrides.rules]
+"@typescript-eslint/no-explicit-any" = "error"

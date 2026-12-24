@@ -46,8 +46,8 @@
   },
   "scripts": {
     "test": "bun test ./test",
-    "typecheck": "bunx tsc --noEmit",
-    "lint": "bunx eslint .",
+    "typecheck": "node node_modules/typescript/bin/tsc --noEmit",
+    "lint": "bash scripts/bun.sh lint --no-script .",
     "prepublishOnly": "node scripts/tree-verdict-prepublish.cjs"
   },
   "dependencies": {
@@ -56,8 +56,7 @@
   "devDependencies": {
     "@esotericsoftware/spine-core": "4.3.13",
     "@types/bun": "^1.4.2",
-    "eslint": "^10.11.0",
-    "typescript": "^5.9.3",
-    "typescript-eslint": "^8.70.1"
+    "typescript": "7.1.2",
+    "typescript-api": "npm:typescript@5.9.3"
   }
 }
