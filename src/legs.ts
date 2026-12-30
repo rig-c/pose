@@ -59,6 +59,7 @@
  */
 import type { Chain, JointMap, Rest } from './map.ts';
 import type { ContactKeysReading } from './contacts.ts';
+import { Problems, Refusal } from './problems.ts';
 
 type Pt = [number, number];
 /** A world 2×2: columns (a, c) — the x axis — and (b, d) — the y axis. */
@@ -132,8 +133,9 @@ export function legsOf(map: JointMap, why: string): { legs: Record<Side, Leg> } 
 // --- 2×2 -------------------------------------------------------------------
 
 const mul = (p: M2, q: M2): M2 => [p[0] * q[0] + p[1] * q[2], p[0] * q[1] + p[1] * q[3], p[2] * q[0] + p[3] * q[2], p[2] * q[1] + p[3] * q[3]];
+const determinant = (m: M2): number => m[0] * m[3] - m[1] * m[2];
 const inv = (m: M2): M2 => {
-  const det = m[0] * m[3] - m[1] * m[2];
+  const det = determinant(m);
   return [m[3] / det, -m[1] / det, -m[2] / det, m[0] / det];
 };
 const apply = (m: M2, v: Pt): Pt => [m[0] * v[0] + m[1] * v[1], m[2] * v[0] + m[3] * v[1]];
@@ -208,30 +210,45 @@ export function posePath(rest: Rest, path: readonly string[], posing: (b: string
     const rb = rest.get(b)!;
     const W0 = restMatrix(rest, b);
     const pz = posing(b);
-    const s = scaleOf(b) ?? 1;
+    const keyedScale = scaleOf(b);
+    const s = keyedScale ?? 1;
+    if (!Number.isFinite(s)) return `bone "${b}" has x scale ${s}; the leg path needs a finite scale`;
+    if (pz !== null && (!Number.isFinite(pz.turn) || !Number.isFinite(pz.target))) {
+      return `bone "${b}" has turn ${pz.turn}° and target ${pz.target}°; the leg path needs finite angles`;
+    }
     const p = rb.parent;
     const top = origin.size === 0;
     if (top || p === null || !m.has(p)) {
       if (!top) return `bone "${b}" is on the path but its parent "${p}" is not`;
+      const W = mul(mul(rot(pz?.turn ?? 0), W0), scaleX(s));
+      if (!W.every(Number.isFinite)) return `bone "${b}" has posed world matrix [${W}]; the leg path needs finite components`;
       origin.set(b, [0, 0]);
-      m.set(b, mul(mul(rot(pz?.turn ?? 0), W0), scaleX(s)));
-      if (scaleOf(b) !== null) scaledAbove.add(b);
+      m.set(b, W);
+      if (keyedScale !== null) scaledAbove.add(b);
       continue;
     }
     const Wp0 = restMatrix(rest, p);
     const Wp = m.get(p)!;
     const rp = rest.get(p)!;
-    const local = apply(inv(Wp0), [rb.worldX - rp.worldX, rb.worldY - rp.worldY]);
+    const setupDet = determinant(Wp0);
+    if (!Number.isFinite(setupDet) || setupDet === 0) return `bone "${b}" has setup parent "${p}" with determinant ${setupDet}; the leg path needs a finite, nonzero determinant`;
+    const setupInverse = inv(Wp0);
+    const local = apply(setupInverse, [rb.worldX - rp.worldX, rb.worldY - rp.worldY]);
     const po = origin.get(p)!;
     const o = apply(Wp, local);
-    origin.set(b, [po[0] + o[0], po[1] + o[1]]);
-    const L0 = mul(inv(Wp0), W0);
+    const at: Pt = [po[0] + o[0], po[1] + o[1]];
+    if (!at.every(Number.isFinite)) return `bone "${b}" has posed origin [${at}]; the leg path needs finite coordinates`;
+    origin.set(b, at);
+    const L0 = mul(setupInverse, W0);
     const under = scaledAbove.has(p);
     const noScale = rb.inherit === 'noScale' || rb.inherit === 'noScaleOrReflection' ? rb.inherit : null;
-    if (pz === null) m.set(b, noScale !== null ? poseNoScale(Wp, Wp0, W0, noScale, 0, 1) : mul(Wp, L0));
-    else if (!under) m.set(b, mul(mul(rot(pz.turn), W0), scaleX(s)));
+    let W: M2;
+    if (pz === null) W = noScale !== null ? poseNoScale(Wp, Wp0, W0, noScale, 0, 1) : mul(Wp, L0);
+    else if (!under) W = mul(mul(rot(pz.turn), W0), scaleX(s));
     else {
       if (!pz.aimX) return `bone "${b}" is mapped under a scaled bone and aimed other than along its x axis; only an "x" aim is solved through a scaled parent`;
+      const posedDet = determinant(Wp);
+      if (!Number.isFinite(posedDet) || posedDet === 0) return `bone "${b}" has posed parent "${p}" with determinant ${posedDet}; the leg path needs a finite, nonzero determinant`;
       const len0 = Math.hypot(W0[0], W0[2]);
       const X: Pt = [s * len0 * Math.cos(pz.target / DEG), s * len0 * Math.sin(pz.target / DEG)];
       const v = apply(inv(Wp), X);
@@ -239,10 +256,13 @@ export function posePath(rest: Rest, path: readonly string[], posing: (b: string
       const k = (Math.atan2(v[1], v[0]) - Math.atan2(l0[1], l0[0])) * DEG;
       // Under noScale / noScaleOrReflection (#153), rig-c normalises the direction carried through Wp to unit length, so the parent's scale is not inherited and the bone's own scalex is s directly.
       const sk = noScale !== null ? s : Math.hypot(v[0], v[1]) / Math.hypot(l0[0], l0[1]);
-      m.set(b, noScale !== null ? poseNoScale(Wp, Wp0, W0, noScale, k, sk) : mul(mul(mul(Wp, rot(k)), L0), scaleX(sk)));
+      if (!Number.isFinite(k) || !Number.isFinite(sk)) return `bone "${b}" solves to rotate ${k}° and x scale ${sk} under "${p}"; the leg path needs finite keys`;
+      W = noScale !== null ? poseNoScale(Wp, Wp0, W0, noScale, k, sk) : mul(mul(mul(Wp, rot(k)), L0), scaleX(sk));
       solved.set(b, { rotate: k, scale: sk });
     }
-    if (under || scaleOf(b) !== null) scaledAbove.add(b);
+    if (!W.every(Number.isFinite)) return `bone "${b}" has posed world matrix [${W}]; the leg path needs finite components`;
+    m.set(b, W);
+    if (under || keyedScale !== null) scaledAbove.add(b);
   }
   return { origin, m, solved };
 }
@@ -252,7 +272,9 @@ export function tipOf(rest: Rest, pose: PathPose, bone: string): Pt {
   const o = pose.origin.get(bone)!;
   const w = pose.m.get(bone)!;
   const len = rest.get(bone)!.length;
-  return [o[0] + w[0] * len, o[1] + w[2] * len];
+  const tip: Pt = [o[0] + w[0] * len, o[1] + w[2] * len];
+  if (!tip.every(Number.isFinite)) throw new Refusal([{ code: 'LEGS_MAP', text: `bone "${bone}" has tip [${tip}] at length ${len}; the leg path needs finite tip coordinates` }]);
+  return tip;
 }
 
 /** The bones from `top` down to each of `ends` (inclusive), parents first; null when an end does not descend from top. */
@@ -437,7 +459,13 @@ export function shiftOver(side: Side, frames: readonly number[], shift: Record<S
   const vs = hit.map((i) => shift[side][i]!);
   const up = Math.max(0, ...vs);
   const down = Math.max(0, ...vs.map((v) => -v));
-  const of = (u: number): AnkleShift => ({ units: u, legLengths: u / leg });
+  const of = (u: number): AnkleShift => {
+    const legLengths = u / leg;
+    if (!(leg > 0) || !Number.isFinite(leg) || !Number.isFinite(legLengths)) {
+      throw new Refusal([{ code: 'LEGS_MAP', text: `side "${side}" has a ${u}-unit ankle shift and a setup hip-to-ankle length of ${leg}; the shift needs a finite ratio to a positive setup length` }]);
+    }
+    return { units: u, legLengths };
+  };
   return { side, frames: runsOf(hit), count: hit.length, above: vs.some((v) => v > 0) ? of(up) : null, below: vs.some((v) => v < 0) ? of(down) : null };
 }
 
@@ -601,7 +629,15 @@ function heightSupportsOf(ankle: Record<Side, readonly Pt[]>, hip: Record<Side, 
 function readSupports(ankle: Record<Side, readonly Pt[]>, hip: Record<Side, readonly Pt[]>, times: readonly number[], secondsOf: (run: [number, number]) => number, inPlace: boolean, lowerAnkle: boolean): { feet: Feet; released: number[] } {
   const n = ankle.r.length;
   const legLength = {} as Record<Side, number>;
-  for (const s of SIDES) legLength[s] = percentile(ankle[s].map((a, i) => Math.hypot(a[0] - hip[s][i]![0], a[1] - hip[s][i]![1])), 0.5);
+  const problems = new Problems();
+  for (const s of SIDES) {
+    const lengths = ankle[s].map((a, i) => Math.hypot(a[0] - hip[s][i]![0], a[1] - hip[s][i]![1]));
+    const invalid = lengths.findIndex((length) => !Number.isFinite(length));
+    if (invalid >= 0) problems.add('LEGS_MAP', `side "${s}" has hip-to-ankle picture length ${lengths[invalid]}px on frame ${invalid}; support needs finite lengths`);
+    legLength[s] = percentile(lengths, 0.5);
+    if (invalid < 0 && !(legLength[s] > 0)) problems.add('LEGS_MAP', `side "${s}" has median hip-to-ankle picture length ${legLength[s]}px; support needs a positive length`);
+  }
+  problems.throwIfAny();
   const mean = (legLength.r + legLength.l) / 2;
   // A jump: both ankles and mid_hip above their rolling floors, for ≥ JUMP_FRAMES frames.
   // #101: at a hand-over the front foot has not landed yet while the back ankle lifts its heel; when

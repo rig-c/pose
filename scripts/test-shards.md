@@ -18,7 +18,23 @@ the median of the measured native baseline file weights, visibly reported as
 unmeasured with its scheduling policy and weight. This is a scheduling policy,
 not a measured duration. No mutable Actions timing cache participates in assignment.
 
-## Current placement: #520
+## Current placement: #526
+
+The last seven prefix blocks now run in five files. Each keeps the fixture
+import and cleanup hook. As in #520, the planner uses the largest sum of
+descendant testcase seconds for each file across the six #500 JUnit runs
+listed below, multiplied by 1000 and divided by 1.6158283022695707.
+The maxima can come from different runs.
+
+| File under `test/` | Prefix blocks | Tests | Max seconds |
+| --- | --- | ---: | ---: |
+| `retarget-2-alternates.test.ts` | 23 | 46 | 59.193205 |
+| `retarget-2-camera.test.ts` | 28 | 6 | 9.978507 |
+| `retarget-2-images.test.ts` | 22, 24 | 7 | 7.449959 |
+| `retarget-2-legs.test.ts` | 25 | 35 | 69.593916 |
+| `retarget-2-tracks.test.ts` | 26–27 | 14 | 17.778580 |
+
+## Previous placement: #520
 
 The 40 tail blocks from #500 now live in ten topic files. The table uses
 the same one-based tail numbering, six JUnit runs and normalization below.
@@ -70,7 +86,7 @@ wave hash stays in `retarget-later.test.ts`, so the smoke reader stays unchanged
 | File | Original block range | Tests | Worst descendant testcase s | Derived scheduling ms |
 | --- | --- | ---: | ---: | ---: |
 | `test/retarget.test.ts` | prefix 1-21 | 95 | 84.972555 | 52587.613969 |
-| `test/retarget-2.test.ts` | prefix 22-28 | 108 | 163.605377 | 101251.708966 |
+| Second prefix file (split in #526) | prefix 22-28 | 108 | 163.605377 | 101251.708966 |
 | `test/retarget-later-1.test.ts` | tail 1-21 | 63 | 106.059218 | 65637.678119 |
 | `test/retarget-later.test.ts` | tail 22-40 | 53 | 150.105105 | 92896.692544 |
 
@@ -152,7 +168,8 @@ file remains required, including the imported shoulder file.
 Production controls exercise positive merging and unknown new files, and plant
 omitted/duplicate/unknown assignment, failed and missing results, observed-file
 omission/duplication/unknown/order, and cancelled prerequisites. The two-new-file
-planner control uses actual source inputs and confirms the two largest retarget
-files (`retarget.test.ts` and `retarget-2.test.ts`) remain on separate shards. Empty shards never invoke Bun without paths.
+planner control uses actual source inputs and confirms the two retarget files with
+the highest scheduling weights remain on separate shards. Empty shards never
+invoke Bun without paths.
 The merged artifact retains the before/after table and current test count;
 synthetic control artifacts are labelled and are not after measurements.
