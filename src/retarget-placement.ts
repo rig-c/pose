@@ -9,9 +9,10 @@ import type { DirectTargets } from './retarget-targets.ts';
 import type { Pt } from './retarget-types.ts';
 import type { WorldPose } from './retarget-world.ts';
 import {
-  type ArtRange, type ByHip, type Raised, type ReachShort, type Switch, clampArt, isRaised, measureArt,
+  type ArtRange, type Switch, clampArt, isRaised, measureArt,
   overflow, RAISED_WRIST_EYES, RANGE_SLACK, reachLimit, runsOf, twoBone, type Switches,
 } from './switch.ts';
+import { wristReport, type WristJob } from './retarget-wrist-report.ts';
 
 /**
  * --raised-by-head (#62): a held upper arm whose re-aimed forearm leaves the
@@ -43,10 +44,8 @@ export function placeWrists(
   // its key skeleton puts the wrist within one hip width of the mid-hip (`byHipChains`) has its wrist placed
   // at the rig's mid-hip + the reference's offset from its mid-hip, in hip widths (each side's median over the
   // span). The rig's hips are the two points `hipOf` reads off the map, posed as the eyes are.
-  const raised: Raised[] = [];
-  const byHip: ByHip[] = [];
   const raisedArt: Array<{ sw: Switch; entries: ArtRange[] }> = [];
-  const raisedJobs: Array<{ anchor: Anchor; sw: Switch; chain: Chain; wrist: (i: number) => Pt; before: Pt[]; reference: Pt[]; placed: Pt[]; refEye: number; rigEye: number; short: Array<{ i: number; how: 'far' | 'near' | 'missed'; shortfall: number }>; upperHeld: number[]; saturated?: Array<{ frame: number; residual: number }>; l0: number; l1: number; farthest: number }> = [];
+  const raisedJobs: WristJob[] = [];
   if (headOk !== null || hipsOk !== null) {
     /** The anchor's two rig points posed on frame i: their midpoint and their distance apart. */
     const pairOn = (an: Anchor, i: number): { centre: Pt; dist: number } => {
@@ -190,7 +189,7 @@ export function placeWrists(
         const t1 = targets.get(b1)!;
         const turn0 = set.turn[b0];
         const turn1 = set.turn[b1];
-        const job: (typeof raisedJobs)[number] = { anchor, sw: s, chain: c, wrist: wristOf, before: [], reference: [], placed: [], refEye, rigEye, short: [], upperHeld: [], l0, l1, farthest: 0 };
+        const job: WristJob = { anchor, sw: s, chain: c, wrist: wristOf, before: [], reference: [], placed: [], refEye, rigEye, short: [], upperHeld: [], l0, l1, farthest: 0 };
         /** Per frame of the span: the forearm's art turn the re-aim asked, and how far past its turn. */
         const foreAsked: number[] = [];
         const foreOver: number[] = [];
@@ -425,45 +424,6 @@ export function placeWrists(
     artRange.push(...own.filter((e) => !solvedBy(e, s)), ...(raisedArt.find((x) => x.sw === s)?.entries ?? []));
   }
   clampArt(sw.switches, map, targets, sw.chainHolds);
-  // Where each raised wrist lands as keyed: after the solve and the set's `turn`.
-  for (const job of raisedJobs) {
-    const after: Pt[] = [];
-    for (let i = job.sw.frames[0]; i <= job.sw.frames[1]; i++) {
-      const a = posedPoint(job.anchor.points[0], i);
-      const b = posedPoint(job.anchor.points[1], i);
-      const w = job.wrist(i);
-      after.push([(w[0] - (a[0] + b[0]) / 2) / job.rigEye, (w[1] - (a[1] + b[1]) / 2) / job.rigEye]);
-    }
-    const worst = (rig: readonly Pt[]): Pt => [Math.max(...rig.map((v, k) => Math.abs(v[0] - job.reference[k]![0]))), Math.max(...rig.map((v, k) => Math.abs(v[1] - job.reference[k]![1])))].map(r6) as Pt;
-    const round = (vs: readonly Pt[]): Pt[] => vs.map((v) => [r6(v[0]), r6(v[1])]);
-    const short: ReachShort[] = [];
-    for (let k = 0; k < job.short.length;) {
-      let m = k;
-      while (m + 1 < job.short.length && job.short[m + 1]!.i === job.short[m]!.i + 1 && job.short[m + 1]!.how === job.short[k]!.how) m++;
-      const fs = job.short.slice(k, m + 1).map((x) => x.shortfall);
-      short.push({ frames: [job.short[k]!.i, job.short[m]!.i], how: job.short[k]!.how, shortfall: { max: r6(Math.max(...fs)), median: r6(median(fs)) } });
-      k = m + 1;
-    }
-    const unit = { rig: r6(job.rigEye), reference: r6(job.refEye) };
-    const entry = {
-      set: job.sw.set,
-      chain: job.chain.name,
-      frames: job.sw.frames,
-      seconds: secondsOf(job.sw.frames),
-      reference: round(job.reference),
-      placed: round(job.placed),
-      before: round(job.before),
-      after: round(after),
-      worst: { before: worst(job.before), after: worst(after), placed: r6(Math.max(...after.map((v, k) => Math.hypot(v[0] - job.placed[k]![0], v[1] - job.placed[k]![1])))) },
-      short,
-      upperHeld: job.upperHeld,
-      ...(job.saturated !== undefined ? { saturated: job.saturated } : {}),
-      reach: { min: r6(Math.abs(job.l0 - job.l1)), max: r6(job.l0 + job.l1), farthest: r6(job.farthest) },
-    };
-    // The unit sits after `seconds`, as the report has always written it.
-    const { set, chain, frames, seconds, ...body } = entry;
-    if (job.anchor.kind === 'head') raised.push({ set, chain, frames, seconds, eyes: unit, ...body });
-    else byHip.push({ set, chain, frames, seconds, hips: unit, ...body });
-  }
+  const { raised, byHip } = wristReport(raisedJobs, posedPoint, secondsOf);
   return { raised, byHip, artRange };
 }
