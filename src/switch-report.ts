@@ -2,7 +2,7 @@
 import type { Side } from './legs.ts';
 import type { AlternateSet, JointMap, SetBind } from './map.ts';
 import { PHASE_SIDE } from './map.ts';
-import type { ArtRange, FrameRun, Move, SetRuns, Switch } from './switch.ts';
+import type { ArtRange, FrameRun, Move, SetRuns, Switch } from './switch-types.ts';
 
 export function median(xs: readonly number[]): number {
   const s = [...xs].sort((a, b) => a - b);

@@ -1,13 +1,6 @@
 /** Two-bone placement and the raised-wrist and reach readings. */
 import { median, runsOf, spanOf } from './switch-report.ts';
-
-// Match retarget.ts's (-180, 180] convention without importing the caller of switch.ts.
-function wrap(deg: number): number {
-  let d = deg % 360;
-  if (d > 180) d -= 360;
-  if (d <= -180) d += 360;
-  return d;
-}
+import { wrap } from './switch-angles.ts';
 
 /**
  * A set's arm is raised (rig-c/pose#62) when its `drawn` world angle on the
