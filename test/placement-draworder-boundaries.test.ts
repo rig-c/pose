@@ -53,7 +53,7 @@ test('draw order uses validated depth and refuses injected layers (POSE_KEYS) or
 
 test('the core motion reader refuses malformed drawOrder offsets instead of restoring setup', () => {
   const motion = (offsets: unknown) => parseMotionSpec({
-    spec: 'rigc-motion/1', archetype: 'figure', cut: 'legs',
+    spec: 'rigc-motion/1', archetype: 'figure', cut: 'legs', easings: {},
     animations: { run: { duration: 1, tracks: [], drawOrder: [{ t: 0, offsets }] } },
   }, 'motion');
   expect(() => motion([{ slot: 'leg', offset: 1 }])).not.toThrow();
