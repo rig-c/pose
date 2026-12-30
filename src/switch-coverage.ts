@@ -53,9 +53,14 @@ export function measureArt(switches: Switch[], map: JointMap, targets: ReadonlyM
       const turns: number[] = [];
       for (let i = sw.frames[0]; i <= sw.frames[1]; i++) turns.push(wrap(target[i]! - drawn));
       const abs = turns.map(Math.abs);
-      sw.artTurn[bone] = { max: r3(Math.max(...abs)), median: r3(median(abs)) };
+      // A bone named "__proto__" must serialize like every other reading.
+      Object.defineProperty(sw.artTurn, bone, {
+        value: { max: r3(Math.max(...abs)), median: r3(median(abs)) },
+        enumerable: true, configurable: true, writable: true,
+      });
       const chain = map.chains.find((c) => c.bones.includes(bone))!;
-      const limits = set.turn[bone] ?? chain.range[bone];
+      const clamped = Object.hasOwn(set.turn, bone);
+      const limits = clamped ? set.turn[bone] : Object.hasOwn(chain.range, bone) ? chain.range[bone] : undefined;
       if (limits === undefined) continue;
       const flag = turns.map((t) => overflow(t, limits) > RANGE_SLACK);
       for (const [a, b] of runsOf(flag, gap)) {
@@ -63,7 +68,7 @@ export function measureArt(switches: Switch[], map: JointMap, targets: ReadonlyM
         for (let k = a; k <= b; k++) if (overflow(turns[k]!, limits) > overflow(turns[worst]!, limits)) worst = k;
         const first = sw.frames[0] + a;
         const last = sw.frames[0] + b;
-        out.push({ set: sw.set, chain: chain.name, bone, frames: [first, last], seconds: r6(endOf(last) - times[first]!), maxOverflow: r3(overflow(turns[worst]!, limits)), turn: r3(turns[worst]!), limits, clamped: bone in set.turn });
+        out.push({ set: sw.set, chain: chain.name, bone, frames: [first, last], seconds: r6(endOf(last) - times[first]!), maxOverflow: r3(overflow(turns[worst]!, limits)), turn: r3(turns[worst]!), limits, clamped });
       }
     }
   }

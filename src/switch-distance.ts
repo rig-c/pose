@@ -68,7 +68,7 @@ export const TURN_EPS = 1e-6;
  * art is re-aimed on purpose, and a key apart from the drawing is the contract.
  */
 export function unaided(a: AlternateSet, b: string, map: JointMap, raisedByHead: boolean): boolean {
-  if (a.turn[b] !== undefined) return false;
+  if (Object.hasOwn(a.turn, b) && a.turn[b] !== undefined) return false;
   if ((a.place ?? null) !== null || a.support !== undefined || a.anchor !== undefined) return false;
   if (raisedByHead && a.chains.some((cn) => map.chains.find((c) => c.name === cn)?.joints[0]?.endsWith('_shoulder') === true)) return false;
   return true;
@@ -88,7 +88,7 @@ export function keyDrawnProblems(map: JointMap, tolerance: number, raisedByHead 
     for (const cn of a.chains) {
       const c = map.chains.find((x) => x.name === cn)!;
       c.bones.forEach((b, k) => {
-        const drawn = a.drawn[b];
+        const drawn = Object.hasOwn(a.drawn, b) ? a.drawn[b] : undefined;
         const p0 = a.pose[c.joints[k]!];
         const p1 = a.pose[c.joints[k + 1]!];
         if (drawn === undefined || p0 === undefined || p1 === undefined || !unaided(a, b, map, raisedByHead)) return;

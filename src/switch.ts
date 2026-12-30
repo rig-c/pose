@@ -86,15 +86,15 @@
 import type { AlternateSet, JointMap, RigSlots } from './map.ts';
 import { PHASE_SIDE } from './map.ts';
 import type {
-  ShortSwitchInfo, SwitchOptions, Switches, Switch, FrameRun, PhaseSpan, SetRuns, SlotTrack,
-  AttachmentKey,
+  ShortSwitchInfo, SwitchOptions, Switches, Switch, FrameRun, PhaseSpan, SetRuns,
 } from './switch-types.ts';
 import { unaided, TURN_EPS, chainDistances, setDistances } from './switch-distance.ts';
-import type { MotionTrack, MotionKey } from './switch-types.ts';
+import { slotLayout } from './switch-layering.ts';
+import { switchRows, switchTracks } from './switch-tracks.ts';
 import { wrap } from './switch-angles.ts';
 import { boundMasks, runsOf, median } from './switch-report.ts';
 import { touches, competing, keyHandOffset } from './switch-groups.ts';
-import { r3, moveBoundaries, keyAtFrame } from './switch-timing.ts';
+import { r3, moveBoundaries } from './switch-timing.ts';
 import type { Side } from './legs.ts';
 import { RANGE_SLACK } from './switch-coverage.ts';
 
@@ -127,71 +127,32 @@ export function artShows(a: AlternateSet, targets: ReadonlyMap<string, readonly 
     if (map !== undefined && !unaided(a, b, map, raisedByHead)) continue;
     const frac = shortInfo?.fractions.get(b);
     if (frac !== undefined && frac[i]! < shortInfo!.cutoff) continue;
-    let t = wrap(targets.get(b)![i]! - drawn);
-    const lim = a.turn[b];
+    const target = targets.get(b)?.[i];
+    if (target === undefined || !Number.isFinite(target) || !Number.isFinite(drawn)) return false;
+    let t = wrap(target - drawn);
+    const lim = ownValue(a.turn, b);
     if (lim !== undefined) t = Math.min(Math.max(t, lim[0]), lim[1]);
-    if (Math.abs(t) > tolerance + TURN_EPS) return false;
+    if (!Number.isFinite(t) || Number.isNaN(tolerance) || Math.abs(t) > tolerance + TURN_EPS) return false;
   }
   return true;
 }
 
-/**
- * How a competing group's slots sit against the torso in the rig's draw order
- * (`slots` is in draw order, back to front, #136): which slot is the never-hidden
- * torso slot (when the group touches or sits beside one), which sets draw their
- * limb slots behind it vs in front of it, whether the base setup slots sit in
- * front of it, and which chain owns each non-torso slot.
- */
+/** A missing drawing or slot is absent even when its name is inherited. */
+function ownValue<T>(record: Record<string, T>, name: string): T | undefined {
+  return Object.hasOwn(record, name) ? record[name] : undefined;
+}
+
 function groupLayering(group: readonly AlternateSet[], map: JointMap, slots: RigSlots) {
-  const rank = new Map([...slots.keys()].map((s, i) => [s, i]));
-  const touched = [...new Set(group.flatMap((a) => [...Object.keys(a.slots), ...a.hides]))].filter((s) => rank.has(s));
-  const hiddenSetup = touched.filter((s) => slots.get(s)!.setup !== null && group.some((a) => a.hides.includes(s)));
-  const extra = touched.filter((s) => slots.get(s)!.setup === null);
-  const torsoSlot = touched.find((s) => slots.get(s)!.setup !== null && !group.some((a) => a.hides.includes(s))) ?? null;
-  let torsoRank: number | null = torsoSlot !== null ? rank.get(torsoSlot)! : null;
-  if (torsoRank === null && hiddenSetup.length > 0 && extra.length > 0) {
-    const minFront = Math.min(...hiddenSetup.map((s) => rank.get(s)!));
-    const maxBack = Math.max(...extra.filter((s) => rank.get(s)! < minFront).map((s) => rank.get(s)!));
-    if (Number.isFinite(maxBack)) {
-      const between = [...slots.keys()].find((s) => !touched.includes(s) && slots.get(s)!.setup !== null && rank.get(s)! > maxBack && rank.get(s)! < minFront);
-      torsoRank = between !== undefined ? rank.get(between)! : minFront - 0.5;
-    }
-  }
-  const limbSlotsOf = (a: AlternateSet) => Object.keys(a.slots).filter((s) => s !== torsoSlot && rank.has(s));
-  const isBehind = (a: AlternateSet): boolean => {
-    if (torsoRank === null) return false;
-    const ls = limbSlotsOf(a);
-    return ls.length > 0 && ls.every((s) => rank.get(s)! < torsoRank) && a.hides.some((h) => (rank.get(h) ?? -1) > torsoRank);
-  };
-  const isFront = (a: AlternateSet): boolean => {
-    if (torsoRank === null) return false;
-    const ls = limbSlotsOf(a);
-    return ls.length > 0 && ls.every((s) => rank.get(s)! > torsoRank);
-  };
-  const baseInFront = torsoRank !== null && hiddenSetup.length > 0 && hiddenSetup.every((s) => rank.get(s)! > torsoRank);
-  const groupChains = [...new Set(group.flatMap((a) => a.chains))];
-  const boneOwner = new Map<string, string>();
-  for (const cn of groupChains) for (const b of map.chains.find((c) => c.name === cn)!.bones) boneOwner.set(b, cn);
-  const slotChain = new Map<string, string>();
-  for (const s of touched) {
-    if (s === torsoSlot) continue;
-    const b = slots.get(s)?.bone;
-    if (b !== undefined && boneOwner.has(b)) {
-      slotChain.set(s, boneOwner.get(b)!);
-      continue;
-    }
-    const side = /(?:^|_)([rl])(?:_|$)/.exec(s)?.[1];
-    const bySide = side === undefined ? undefined : groupChains.find((c) => new RegExp(`(?:^|_)${side}(?:_|$)`).test(c));
-    if (bySide !== undefined) slotChain.set(s, bySide);
-    else if (groupChains.length === 1) slotChain.set(s, groupChains[0]!);
-  }
+  const { rank, hiddenSetup, boneOwner, torsoSlot, torsoRank, touched, isBehind, isFront, baseInFront, slotChain } = slotLayout(group, map, slots);
   const isChainBehindBase = (a: AlternateSet, cn: string): boolean => {
     if (!a.chains.includes(cn)) return false;
     if (isBehind(a)) return true;
     const setupSlots = hiddenSetup.filter((s) => slotChain.get(s) === cn && slots.get(s)?.bone !== torsoSlot);
     const setSlots = Object.keys(a.slots).filter((s) => slotChain.get(s) === cn && rank.has(s));
     if (setupSlots.length === 0 || setSlots.length === 0) return false;
-    if (setupSlots.every((s) => a.slots[s] !== undefined && a.slots[s] !== slots.get(s)?.setup)) return true;
+    if (setupSlots.every((s) => Object.hasOwn(a.slots, s))) {
+      if (setupSlots.every((s) => a.slots[s] !== undefined && a.slots[s] !== slots.get(s)?.setup)) return true;
+    }
     const boneSetup = setupSlots.filter((s) => boneOwner.has(slots.get(s)?.bone ?? ''));
     const refSetup = boneSetup.length > 0 ? boneSetup : setupSlots;
     return setupSlots.every((s) => a.hides.includes(s)) && Math.max(...setSlots.map((s) => rank.get(s)!)) < Math.min(...refSetup.map((s) => rank.get(s)!));
@@ -444,34 +405,8 @@ export function selectSwitches(map: JointMap, targets: ReadonlyMap<string, reado
   const order = (name: string) => map.alternates.findIndex((a) => a.name === name);
   switches.sort((x, y) => x.frames[0] - y.frames[0] || order(x.set) - order(y.set));
 
-  // What each touched slot shows per frame, then a key wherever that changes.
-  const slotOrder: string[] = [];
-  const boneOrder: string[] = [];
-  for (const a of map.alternates) {
-    for (const s of [...Object.keys(a.slots), ...a.hides]) if (!slotOrder.includes(s)) slotOrder.push(s);
-    for (const b of Object.keys(a.offsets)) if (!boneOrder.includes(b)) boneOrder.push(b);
-  }
-  const shown = new Map<string, Array<string | null>>();
-  const slotSets = map.alternates.some(a => a.swing !== undefined) ? new Map<string, Array<string | null>>() : undefined;
-  const markSet = (slot: string, frame: number, set: string): void => {
-    if (slotSets === undefined) return;
-    if (!slotSets.has(slot)) slotSets.set(slot, Array<string | null>(n).fill(null));
-    slotSets.get(slot)![frame] = set;
-  };
-  const moved = new Map<string, Array<[number, number]>>();
-  for (const sw of switches) {
-    const values: Array<[string, string | null]> = [...Object.entries(sw.slots), ...sw.hides.map((h): [string, null] => [h, null])];
-    for (const [s, v] of values) {
-      if (!shown.has(s)) shown.set(s, Array.from({ length: n }, () => slots.get(s)!.setup));
-      const row = shown.get(s)!;
-      for (let i = sw.frames[0]; i <= sw.frames[1]; i++) { row[i] = v; markSet(s, i, sw.set); }
-    }
-    for (const [b, o] of Object.entries(sw.offsets)) {
-      if (!moved.has(b)) moved.set(b, Array.from({ length: n }, (): [number, number] => [0, 0]));
-      const row = moved.get(b)!;
-      for (let i = sw.frames[0]; i <= sw.frames[1]; i++) row[i] = o;
-    }
-  }
+  const rows = switchRows(map, slots, switches, n);
+  const { shown, markSet, slotSets } = rows;
   // #136/#139/#162/#180/#187: between two gesture sets, switch both arms on one frame t_switch
   // where the measured path crosses halfway between their drawn poses without dropping to the base arm,
   // and in a one-sided gesture set keep an arm whose wrist stays behind the torso on its previous behind set.
@@ -514,17 +449,17 @@ export function selectSwitches(map: JointMap, targets: ReadonlyMap<string, reado
       if (!layer.isBehind(prevSet) || set === prevSet || set.chains.length < 2) continue;
       const hasUpChain = set.chains.some((cn) => {
         const c = map.chains.find((x) => x.name === cn);
-        return c !== undefined && c.bones.some((b) => (set.drawn[b] ?? -180) > 0);
+        return c !== undefined && c.bones.some((b) => (ownValue(set.drawn, b) ?? -180) > 0);
       });
       if (!hasUpChain) continue;
       for (const cn of set.chains) {
         if (set.support?.includes(cn) === true) continue;
         const c = map.chains.find((x) => x.name === cn);
         if (c === undefined) continue;
-        const allDown = c.bones.every((b) => (set.drawn[b] ?? 0) < 0);
+        const allDown = c.bones.every((b) => (ownValue(set.drawn, b) ?? 0) < 0);
         if (!allDown) continue;
         const keyNearPrev =
-          c.bones.every((b) => set.drawn[b] !== undefined && prevSet.drawn[b] !== undefined) &&
+          c.bones.every((b) => ownValue(set.drawn, b) !== undefined && ownValue(prevSet.drawn, b) !== undefined) &&
           c.bones.reduce((s, b) => s + Math.abs(wrap(set.drawn[b]! - prevSet.drawn[b]!)), 0) / c.bones.length <= opts.switchTolerance;
         if (!keyNearPrev) continue;
         const ho = opts.handOffsets?.get(cn);
@@ -546,7 +481,7 @@ export function selectSwitches(map: JointMap, targets: ReadonlyMap<string, reado
           if (blocked[i]) continue;
           cArr[i] = prevSet;
           for (const [s, sc] of layer.slotChain) {
-            if (sc === cn && shown.has(s)) { shown.get(s)![i] = prevSet.slots[s] ?? null; markSet(s, i, prevSet.name); }
+            if (sc === cn && shown.has(s)) { shown.get(s)![i] = ownValue(prevSet.slots, s) ?? null; markSet(s, i, prevSet.name); }
           }
         }
       }
@@ -590,11 +525,11 @@ export function selectSwitches(map: JointMap, targets: ReadonlyMap<string, reado
       const rawChainMax = (a: AlternateSet, cn: string, i: number): number => {
         const c = map.chains.find((x) => x.name === cn);
         if (c === undefined) return Infinity;
-        return Math.max(...c.bones.map((b) => (a.drawn[b] !== undefined ? Math.abs(wrap(targets.get(b)![i]! - a.drawn[b]!)) : 0)));
+        return Math.max(...c.bones.map((b) => (ownValue(a.drawn, b) !== undefined ? Math.abs(wrap(targets.get(b)![i]! - a.drawn[b]!)) : 0)));
       };
       const isTightSet = (a: AlternateSet, cn: string): boolean => {
         const c = map.chains.find((x) => x.name === cn);
-        return c !== undefined && c.bones.some((b) => a.turn[b] !== undefined && a.turn[b]![1] - a.turn[b]![0] <= 10);
+        return c !== undefined && c.bones.some((b) => Object.hasOwn(a.turn, b) && a.turn[b] !== undefined && a.turn[b]![1] - a.turn[b]![0] <= 10);
       };
       const cPick = new Map<string, Array<AlternateSet | null>>();
       for (const cn of chains) {
@@ -680,11 +615,11 @@ export function selectSwitches(map: JointMap, targets: ReadonlyMap<string, reado
             const parentBone = bIdx > 0 ? ch.bones[bIdx - 1] : undefined;
             const tg = targets.get(b) as number[] | undefined;
             const parentTg = parentBone !== undefined ? targets.get(parentBone) : undefined;
-            const d0World = set0.drawn[b];
-            const d1World = set1.drawn[b];
+            const d0World = ownValue(set0.drawn, b);
+            const d1World = ownValue(set1.drawn, b);
             if (tg === undefined || d0World === undefined || d1World === undefined) continue;
-            const pd0 = parentBone !== undefined ? set0.drawn[parentBone] : undefined;
-            const pd1 = parentBone !== undefined ? set1.drawn[parentBone] : undefined;
+            const pd0 = parentBone !== undefined ? ownValue(set0.drawn, parentBone) : undefined;
+            const pd1 = parentBone !== undefined ? ownValue(set1.drawn, parentBone) : undefined;
             const jointAngle = (i: number): number =>
               parentTg !== undefined ? wrap(tg[i]! - parentTg[i]!) : tg[i]!;
             const d0 = pd0 !== undefined ? wrap(d0World - pd0) : d0World;
@@ -721,8 +656,8 @@ export function selectSwitches(map: JointMap, targets: ReadonlyMap<string, reado
           const raw = targets.get(b)![i]!;
           if (clampEnd0 >= g0 && i > clampEnd0) {
             const frac = opts.shortInfo?.fractions.get(b)?.[i] ?? 1;
-            const d0 = set0.drawn[b];
-            const d1 = set1.drawn[b];
+            const d0 = ownValue(set0.drawn, b);
+            const d1 = ownValue(set1.drawn, b);
             if (frac < 0.6 && d0 !== undefined && d1 !== undefined) {
               const steps = g1 + 1 - clampEnd0;
               return wrap(d0 + ((i - clampEnd0) / steps) * wrap(d1 - d0));
@@ -735,8 +670,8 @@ export function selectSwitches(map: JointMap, targets: ReadonlyMap<string, reado
         const measureBones = measureChains.flatMap((cn) => map.chains.find((c) => c.name === cn)?.bones ?? []);
         const rootBones = measureChains
           .map((cn) => map.chains.find((c) => c.name === cn)?.bones[0])
-          .filter((b): b is string => b !== undefined && set0.drawn[b] !== undefined && set1.drawn[b] !== undefined);
-        const pairs = measureBones.filter((b) => set0.drawn[b] !== undefined && set1.drawn[b] !== undefined);
+          .filter((b): b is string => b !== undefined && ownValue(set0.drawn, b) !== undefined && ownValue(set1.drawn, b) !== undefined);
+        const pairs = measureBones.filter((b) => ownValue(set0.drawn, b) !== undefined && ownValue(set1.drawn, b) !== undefined);
         const span = pairs.length > 0
           ? pairs.reduce((s, b) => s + Math.abs(wrap(set1.drawn[b]! - set0.drawn[b]!)), 0) / pairs.length
           : 0;
@@ -844,11 +779,11 @@ export function selectSwitches(map: JointMap, targets: ReadonlyMap<string, reado
         if (blocked[i]) continue;
         for (const [s, cn] of layer.slotChain) {
           const a = cPick.get(cn)?.[i] ?? null;
-          if (a !== null) { shown.get(s)![i] = a.slots[s] ?? null; markSet(s, i, a.name); }
+          if (a !== null) { shown.get(s)![i] = ownValue(a.slots, s) ?? null; markSet(s, i, a.name); }
         }
         if (layer.torsoSlot !== null && shown.has(layer.torsoSlot)) {
           const picked = (switchingChains.length > 0 ? switchingChains : chains).map((cn) => cPick.get(cn)![i]);
-          if (picked.every((a) => a !== null)) { shown.get(layer.torsoSlot)![i] = picked[0]!.slots[layer.torsoSlot] ?? slots.get(layer.torsoSlot)!.setup; markSet(layer.torsoSlot, i, picked[0]!.name); }
+          if (picked.every((a) => a !== null)) { shown.get(layer.torsoSlot)![i] = ownValue(picked[0]!.slots, layer.torsoSlot) ?? slots.get(layer.torsoSlot)!.setup; markSet(layer.torsoSlot, i, picked[0]!.name); }
         }
       }
     }
@@ -868,41 +803,7 @@ export function selectSwitches(map: JointMap, targets: ReadonlyMap<string, reado
       }
     }
   }
-  // rig-c/pose#360: a bound span wins its slots outright on its frames.
-  for (const sw of switches) {
-    if (sw.bound !== true) continue;
-    for (let i = sw.frames[0]; i <= sw.frames[1]; i++) {
-      for (const [sl, v] of Object.entries(sw.slots)) { shown.get(sl)![i] = v; markSet(sl, i, sw.set); }
-      for (const h of sw.hides) { shown.get(h)![i] = null; markSet(h, i, sw.set); }
-    }
-  }
-  const slotTracks: SlotTrack[] = [];
-  for (const s of slotOrder) {
-    const row = shown.get(s);
-    if (row === undefined) continue;
-    let prev = slots.get(s)!.setup;
-    const keys: AttachmentKey[] = [];
-    row.forEach((v, i) => {
-      if (v === prev) return;
-      keys.push({ t: keyAtFrame(times, i), v });
-      prev = v;
-    });
-    if (keys.length > 0) slotTracks.push({ slot: s, property: 'attachment', keys });
-  }
-  const offsetTracks: MotionTrack[] = [];
-  for (const b of boneOrder) {
-    const row = moved.get(b);
-    if (row === undefined) continue;
-    const keys: MotionKey[] = [{ t: 0, v: [r3(row[0]![0]), r3(row[0]![1])] }];
-    row.forEach((v, i) => {
-      const prev = row[i - 1];
-      if (i === 0 || (prev![0] === v[0] && prev![1] === v[1])) return;
-      keys.push({ t: keyAtFrame(times, i), v: [r3(v[0]), r3(v[1])] });
-    });
-    // Every key but the last holds until the next (a stepped curve on the last has nothing to ease to).
-    for (let k = 0; k + 1 < keys.length; k++) keys[k]!.ease = 'stepped';
-    offsetTracks.push({ bone: b, property: 'translate', keys });
-  }
+  const { slotTracks, offsetTracks } = switchTracks(rows, switches, slots, times);
   return { switches, runs, slotTracks, offsetTracks, shown, distances, chainHolds, ...(slotSets === undefined ? {} : { slotSets }) };
 }
 

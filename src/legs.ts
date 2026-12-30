@@ -57,12 +57,12 @@
  * the hip's x drift from the first frame to the last is spread back over the
  * frames (`closeLoop`), so the loop carries no net travel.
  */
-import type { Rest, Chain } from './map.ts';
+import type { Rest } from './map.ts';
 import type { Posing, PathPose } from './legs-matrix.ts';
 import { restMatrix, mul, rot, scaleX, determinant, inv, apply, poseNoScale, DEG } from './legs-matrix.ts';
 import type {
   Pt, M2, LegScale, ClampedScaleRun, Side, Feet, Lowered, Step, SpeedSignal, Contact,
-  SupportSignal, Floor, BlendFrame, Closure, StanceLower, SupportScaleRun, StancePosed,
+  SupportSignal, Floor, BlendFrame, Closure, StanceLower, StancePosed,
   Stance, StanceState, StanceRun, StanceOver,
 } from './legs-model.ts';
 import {
@@ -72,7 +72,10 @@ import {
 import { runs, rollingFloor, rangeOf, hipStepOf } from './legs-floor.ts';
 import { Problems } from './problems.ts';
 import { lowerOf, rangeUsed } from './legs-blend.ts';
+import { projectFigureScale } from './legs-figure-scale.ts';
 
+export { FROZEN_STEP_PX, FROZEN_MIN_FRAMES } from './legs-figure-scale.ts';
+export { scaleSupport } from './legs-support-scale.ts';
 export type {
   M2, Side, Leg, SupportScaleRun, ClampedScaleRun, LegScale, LegSegmentRatio, AnkleShift,
   FreeAnkleShift, Step, Feet, Lowered, Contact, SpeedSignal, SupportSignal, FloorShift,
@@ -104,7 +107,9 @@ export function posePath(rest: Rest, path: readonly string[], posing: (b: string
   const solved = new Map<string, { rotate: number; scale: number }>();
   const scaledAbove = new Set<string>();
   for (const b of path) {
-    const rb = rest.get(b)!;
+    if (m.has(b)) return `bone "${b}" occurs twice on the leg path; each bone must occur once`;
+    const rb = rest.get(b);
+    if (rb === undefined) return `bone "${b}" is on the leg path but missing from the rest pose`;
     const W0 = restMatrix(rest, b);
     const pz = posing(b);
     const keyedScale = scaleOf(b);
@@ -166,6 +171,12 @@ export function posePath(rest: Rest, path: readonly string[], posing: (b: string
 
 /** One segment's scale per frame: picture length ÷ straight length (the larger of the two sides' 95th percentiles, #148, scaled per leg when setup leg lengths differ, #225), clamped; its asked scale without the clamp floor (#107); and the runs clamped with their asked values (#225). */
 export function legScaleOf(lengths: readonly number[], limits: [number, number], straight = percentile(lengths, STRAIGHT_PERCENTILE)): Omit<LegScale, 'chain' | 'bone' | 'joints'> {
+  const problems = new Problems();
+  if (lengths.length === 0) problems.add('LEGS_MAP', 'segment has 0 frames; scale needs at least one picture length');
+  if (!Number.isFinite(straight) || straight <= 0) problems.add('LEGS_MAP', `segment has straight length ${straight}px; scale needs a finite positive length`);
+  const invalid = lengths.findIndex((l) => !Number.isFinite(l) || l < 0);
+  if (invalid >= 0) problems.add('LEGS_MAP', `segment has length ${lengths[invalid]}px on frame ${invalid}; scale needs finite nonnegative lengths`);
+  problems.throwIfAny();
   const ratio = lengths.map((l) => l / straight);
   const scale = ratio.map((r) => Math.min(Math.max(r, limits[0]), limits[1]));
   const asked = ratio.map((r) => Math.min(r, limits[1]));
@@ -832,81 +843,8 @@ function placeHip(feet: Feet, offset: (i: number, s: Side) => Pt, travel: (i: nu
 /** Maximum per-frame relative step of the continuous figure-scale curve (`rig-c/pose#163`). */
 export const FIGURE_SCALE_STEP = 0.01;
 
-/** Consecutive frames whose raw figure height stays within this many pixels over ≥ `FROZEN_MIN_FRAMES` frames hold their span median (`rig-c/pose#163`). */
-export const FROZEN_STEP_PX = 0.5;
-
-export const FROZEN_MIN_FRAMES = 5;
-
-function medianOf(xs: readonly number[]): number {
-  const s = [...xs].sort((a, b) => a - b);
-  const m = s.length >> 1;
-  return s.length % 2 === 1 ? s[m]! : (s[m - 1]! + s[m]!) / 2;
-}
-
-/**
- * Continuous per-frame figure scale `s[i]` (`s[0] = 1`, `rig-c/pose#163`,
- * `rig-c/pose#161`): L2 projection of `log(raw)` onto the rate-limited corridor
- * `|log(s[i+1] / s[i])| <= log(1 + FIGURE_SCALE_STEP)` (`≤ 1%` per frame),
- * holding any frozen span (`≥ FROZEN_MIN_FRAMES` frames where consecutive raw
- * heights move by `≤ FROZEN_STEP_PX`) constant at its span median.
- */
 export function figureScaleOf(raw: readonly number[], maxStep = FIGURE_SCALE_STEP): number[] {
-  const m = raw.length;
-  if (m === 0) return [];
-  const u = raw.map((v) => Math.log(Math.max(1e-6, v)));
-  const spans: Array<{ lo: number; hi: number; val: number }> = [];
-  for (let i = 0; i < m - 1;) {
-    if (Math.abs(raw[i + 1]! - raw[i]!) > FROZEN_STEP_PX) {
-      i++;
-      continue;
-    }
-    let j = i + 1;
-    while (j + 1 < m && Math.abs(raw[j + 1]! - raw[j]!) <= FROZEN_STEP_PX) j++;
-    if (j - i + 1 >= FROZEN_MIN_FRAMES) {
-      const med = Math.log(Math.max(1e-6, medianOf(raw.slice(i, j + 1))));
-      for (let k = i; k <= j; k++) u[k] = med;
-      spans.push({ lo: i, hi: j, val: med });
-    }
-    i = j + 1;
-  }
-  const r0 = Math.log(1 + maxStep);
-  const r = new Array<number>(Math.max(0, m - 1)).fill(r0);
-  for (const sp of spans) {
-    for (let i = sp.lo; i < sp.hi; i++) r[i] = 0;
-  }
-  for (let k = 0; k + 1 < spans.length; k++) {
-    const a = spans[k]!;
-    const b = spans[k + 1]!;
-    const gap = b.lo - a.hi;
-    if (gap > 0) {
-      const needed = Math.abs(b.val - a.val) / gap;
-      if (needed > r0) {
-        for (let i = a.hi; i < b.lo; i++) {
-          r[i] = Math.max(needed, Math.abs(u[i + 1]! - u[i]!)) * 1.0001;
-        }
-      }
-    }
-  }
-  const lam = new Array<number>(Math.max(0, m - 1)).fill(0);
-  const y = [...u];
-  for (let iter = 0; iter < 5000; iter++) {
-    let maxChange = 0;
-    for (let i = 0; i < m - 1; i++) {
-      const z = lam[i]! + 0.5 * (y[i + 1]! - y[i]!);
-      const thresh = 0.5 * r[i]!;
-      const next = z > thresh ? z - thresh : z < -thresh ? z + thresh : 0;
-      const d = next - lam[i]!;
-      if (Math.abs(d) > 1e-12) {
-        lam[i] = next;
-        y[i] = y[i]! + d;
-        y[i + 1] = y[i + 1]! - d;
-        if (Math.abs(d) > maxChange) maxChange = Math.abs(d);
-      }
-    }
-    if (maxChange < 1e-11) break;
-  }
-  const y0 = y[0]!;
-  return y.map((v) => Math.exp(v - y0));
+  return projectFigureScale(raw, maxStep);
 }
 
 /**
@@ -933,96 +871,6 @@ export function stanceRangeOf(ankle: Record<Side, readonly Pt[]>, hip: Record<Si
     out[s] = len.map((l) => (straight > 1e-9 && Number.isFinite(l) ? Math.min(STANCE_BOUNDS[0], l / straight) : STANCE_BOUNDS[0]));
   }
   return out;
-}
-
-/**
- * Under `--plant-feet` and `--leg-scale`, a supporting leg segment that asks a
- * scale under `--leg-scale`'s floor (`limits[0]`) follows its asked scale down
- * to the bound #95 derives from the leg's own range (`min(limits[0], r(i))`) so
- * the supporting ankle stays on #85's floor after #107 (rig-c/pose#133). The
- * free leg keeps the configured clamp. When an asked scale goes under #95's
- * bound (`lower`, defaulting to the segment's own range `asked[i]`), it is
- * clamped there and the hip rises by the vertical remainder (`askedOffset −
- * usedOffset`), never sinks.
- */
-export function scaleSupport(
-  legScale: LegScale[],
-  scales: Map<string, number[]>,
-  feet: Feet,
-  legs: Record<Side, { chain: Chain; ankleBone: string }>,
-  hip: Pt[],
-  askedOffset: (i: number, s: Side) => Pt,
-  usedOffset: (i: number, s: Side) => Pt,
-  lower?: StanceLower,
-): void {
-  const n = feet.support.length;
-  const tracked = new Array<Side | null>(n).fill(null);
-  for (const t of feet.tracked ?? []) for (let i = t.frames[0]; i <= t.frames[1]; i++) tracked[i] = t.side;
-  const byBone = new Map(legScale.map((ls) => [ls.bone, ls]));
-  const copied = new Set<string>();
-  const ensureCopy = (b: string): number[] => {
-    const cur = scales.get(b)!;
-    if (copied.has(b)) return cur;
-    const copy = [...cur];
-    scales.set(b, copy);
-    copied.add(b);
-    return copy;
-  };
-  const perBone = new Map<string, Array<{ frame: number; side: Side; asked: number; used: number; bound: number; clamped: boolean; hipRise: number }>>();
-  for (let i = 0; i < n; i++) {
-    const s = feet.support[i] ?? tracked[i] ?? null;
-    if (s === null) continue;
-    const touched: Array<{ bone: string; asked: number; used: number; bound: number; clamped: boolean }> = [];
-    for (const b of legs[s].chain.bones) {
-      const ls = byBone.get(b);
-      if (ls === undefined) continue;
-      const asked = ls.asked[i]!;
-      const floor = ls.limits[0];
-      if (!(asked < floor)) continue;
-      const r = lower !== undefined ? lower[s][i]! : asked;
-      const bound = Math.min(floor, r);
-      const used = Math.max(asked, bound);
-      const clamped = used > asked + 1e-12;
-      ensureCopy(b)[i] = used;
-      touched.push({ bone: b, asked, used, bound, clamped });
-    }
-    if (touched.length === 0) continue;
-    let hipRise = 0;
-    if (touched.some((t) => t.clamped)) {
-      hipRise = Math.max(0, askedOffset(i, s)[1] - usedOffset(i, s)[1]);
-      hip[i]![1] += hipRise;
-    }
-    for (const t of touched) {
-      const list = perBone.get(t.bone) ?? [];
-      list.push({ frame: i, side: s, ...t, hipRise });
-      perBone.set(t.bone, list);
-    }
-  }
-  for (const ls of legScale) {
-    const entries = perBone.get(ls.bone);
-    if (entries === undefined || entries.length === 0) continue;
-    const out: SupportScaleRun[] = [];
-    for (const e of entries) {
-      const last = out[out.length - 1];
-      if (last !== undefined && last.side === e.side && last.frames[1] === e.frame - 1 && (last.clamped !== undefined) === e.clamped) {
-        last.frames[1] = e.frame;
-        last.asked = { min: Math.min(last.asked.min, e.asked), max: Math.max(last.asked.max, e.asked) };
-        last.used = { min: Math.min(last.used.min, e.used), max: Math.max(last.used.max, e.used) };
-        if (last.clamped !== undefined) {
-          last.clamped = { bound: Math.min(last.clamped.bound, e.bound), hipRise: Math.max(last.clamped.hipRise, e.hipRise) };
-        }
-      } else {
-        out.push({
-          side: e.side,
-          frames: [e.frame, e.frame],
-          asked: { min: e.asked, max: e.asked },
-          used: { min: e.used, max: e.used },
-          ...(e.clamped ? { clamped: { bound: e.bound, hipRise: e.hipRise } } : {}),
-        });
-      }
-    }
-    ls.support = out;
-  }
 }
 
 /** A lifted free foot is planted again only when its height comes back under this fraction of the tolerance (#87): hysteresis, a stated factor, not tuned. */
