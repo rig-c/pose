@@ -327,6 +327,9 @@ function sameTimes(p: Problems, code: string, aw: string, a: readonly number[], 
   const off: string[] = [];
   let k = 0;
   for (let i = 0; i < a.length; i++) {
+    // A sample can be within tolerance yet repeat its neighbour. Check here
+    // so cloth fitting retains its own CLOTH_FIT_WINDOWS interval diagnostic.
+    if (i > 0 && b[i]! <= b[i - 1]!) p.add(code, `${bw} frame ${i} time ${b[i]}s must be after frame ${i - 1} at ${b[i - 1]}s`);
     const d = Math.abs(a[i]! - b[i]!);
     if (d > TIME_TOLERANCE + 1e-12) {
       k++;

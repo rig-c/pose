@@ -55,7 +55,7 @@ test('cleaned record distinguishes joints and refuses duplicate rows and wrong v
   expect(() => seqOf({ ...seqDoc(1), spec: 'rig-pose-sequence/2' })).toThrow('POSE_SPEC');
 });
 
-test('hands and cloth require distinct increasing samples, known versions and finite values', () => {
+test('hands and cloth require nonempty tracks, known versions and finite values', () => {
   const hands = (times: number[]) => readHands(JSON.stringify({ frames: times.map(t => ({ t, points: null })) }), 'hands');
   const cloth = (times: number[], spec: string = CLOTH_SPEC) => readCloth(JSON.stringify({
     spec, hipWidth: { median: 1, unit: 'picture px' }, frames: times.map(t => ({ t, hip_x: 0, hem_mid: 0 })),
@@ -64,8 +64,8 @@ test('hands and cloth require distinct increasing samples, known versions and fi
   expect(cloth([0, 1]).times).toEqual([0, 1]);
   for (const times of [[], [1, 1], [1, 0]]) {
     expect(() => hands(times)).toThrow('COMPARE_HANDS');
-    expect(() => cloth(times)).toThrow('COMPARE_CLOTH');
   }
+  expect(() => cloth([])).toThrow('COMPARE_CLOTH');
   expect(() => cloth([0], 'unknown')).toThrow('COMPARE_CLOTH');
   expect(() => readHands('{"frames":[{"t":1e999,"points":null}]}', 'hands')).toThrow('COMPARE_HANDS');
   expect(() => readHands('{"frames":[{"t":0}]}', 'hands')).toThrow('COMPARE_HANDS');

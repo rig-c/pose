@@ -116,10 +116,7 @@ export function readCloth(text: string, where: string): ClothTrack {
         p.add('COMPARE_CLOTH', `${fw}: ${bad.join(', ')}; every value is a finite number (t in seconds, positions in hip widths)`);
         return;
       }
-      const time = f.t as number;
-      const previous = out.times.at(-1);
-      if (previous !== undefined && time <= previous) p.add('COMPARE_CLOTH', `${fw} time ${time}s must be after ${previous}s`);
-      out.times.push(time);
+      out.times.push(f.t as number);
       out.hip.push(f.hip_x as number);
       out.hem.push(f.hem_mid as number);
     });

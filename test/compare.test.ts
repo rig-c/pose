@@ -296,6 +296,19 @@ describe('cloth: #34\'s figures against the reference\'s bands', () => {
     hem: Array.from({ length: N }, (_, i) => gain * x(i - lag)),
   });
   const windows = [{ name: 'A', from: 1, to: 9 }];
+
+  test('cloth times within 1 ms still have to increase', () => {
+    const seq = makeSeq(N);
+    seq.frames[1]!.t = 0.0005;
+    const reference = track('reference', 2, 1);
+    const render = track('render', 2, 1);
+    reference.times[1] = render.times[1] = seq.frames[1]!.t;
+    const measure = () => run(seq, { cloth: { reference, render, windows } }, seq);
+    expect(measure().frames).toBe(N);
+    render.times[1] = 0;
+    expect(measure).toThrow(/COMPARE_CLOTH_TIMES.*render frame 1.*after frame 0/);
+  });
+
   test('the reference against itself is in every band; a hem that only follows the hips (ratio 1, not 2) is a swing-ratio finding, fix class rig', () => {
     const seq = makeSeq(N);
     const same = run(seq, { cloth: { reference: track('cr', 2, 1), render: track('cr', 2, 1), windows } }, seq);
