@@ -107,9 +107,17 @@
     "test/pelvis-order.test.ts": 5,
     "test/smoke.test.ts": 4,
     "test/shoulderlift.test.ts": 0,
-    "test/retarget-later.test.ts": 92896.69254410533,
     "test/retarget-2.test.ts": 101251.70896573731,
-    "test/retarget-later-1.test.ts": 65637.67811903694
+    "test/retarget-arm-ik.test.ts": 10048.484097718956,
+    "test/retarget-camera.test.ts": 9532.671867651363,
+    "test/retarget-gesture-bridges.test.ts": 7859.331948922228,
+    "test/retarget-leg-scale.test.ts": 10416.637074841865,
+    "test/retarget-nod-and-dials.test.ts": 17865.96011435865,
+    "test/retarget-placement.test.ts": 22280.6649378727,
+    "test/retarget-planted-feet.test.ts": 31322.13548240998,
+    "test/retarget-stance.test.ts": 18614.993287190202,
+    "test/retarget-switches-and-seams.test.ts": 16860.497468532954,
+    "test/retarget-yaw.test.ts": 14073.789874863895
   },
   "order": [
     "test/stance.test.ts",
@@ -5002,7 +5010,7 @@
     "test/depthscale.test.ts": [
       "f8168235849bbb420e905005d8c53998aa76f6cabb38140f9a3105989d421de9"
     ],
-    "test/retarget-later-1.test.ts": [
+    "test/retarget-placement.test.ts": [
       "0e890520d06739e183392533ecbc5f9f9001ac8c8d81e352454dff376167ed51"
     ]
   },
