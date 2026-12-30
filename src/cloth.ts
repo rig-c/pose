@@ -34,6 +34,40 @@ type CorePhysicsTimeline = NonNullable<CompiledDocument['animations'][number]['c
 
 const DEG = 180 / Math.PI;
 
+// The array includes the initial pose as well as each advance.
+const MAX_CLOTH_STEPS = 2 ** 32 - 2;
+
+function clothStepCount(duration: number, fps: number, animation: string, where: string): number {
+  const dt = 1 / fps;
+  const count = duration === 0 ? 0 : Math.max(1, Math.round(duration * fps));
+  if (!(dt > 0 && Number.isFinite(physicsClockStep(dt))) || !Number.isFinite(count) || count > MAX_CLOTH_STEPS) {
+    throw new Refusal([{ code: 'CLOTH_STEP', text: `${where}, animation "${animation}": ${duration}s at ${fps} fps gives dt ${dt}s and ${count} steps; required a positive finite physics clock step and at most ${MAX_CLOTH_STEPS} steps` }]);
+  }
+  return count;
+}
+
+function checkClothPhysicsSteps(doc: CompiledDocument, dt: number, where: string): void {
+  const names = new Set<string>();
+  const p = new Problems();
+  for (const { record } of doc.constraints) {
+    if (record?.kind !== 'physics') continue;
+    if (names.has(record.name)) p.add('CLOTH_FIT_CONSTRAINTS', `${where}: physics constraint "${record.name}" is declared twice; cloth requires a unique name for each physics state`);
+    names.add(record.name);
+    // Core advances by repeated subtraction. A positive step can still
+    // round away completely at the scale of the sample clock.
+    const elapsed = physicsClockStep(dt);
+    if (!(Number.isFinite(record.step) && record.step > 0 && elapsed - record.step < elapsed)) {
+      p.add('CLOTH_STEP', `${where}: physics constraint "${record.name}" on "${record.bone}" has fixed step ${record.step}s for sample dt ${dt}s; required a positive finite fixed step that decreases the remaining time ${elapsed}s`);
+    } else {
+      const decay = record.damping ** (60 * record.step);
+      if (!Number.isFinite(decay)) {
+        p.add('CLOTH_STEP', `${where}: physics constraint "${record.name}" on "${record.bone}" has damping ${record.damping} and fixed step ${record.step}s, giving per-step decay ${decay}; required a finite decay`);
+      }
+    }
+  }
+  p.throwIfAny();
+}
+
 export interface ClothFrameRow {
   i: number;
   t: number;
@@ -169,11 +203,15 @@ export function measureSkirtTriangles(
   triangles: ReadonlyArray<readonly [Pt, Pt, Pt]>,
   vertices: ReadonlyArray<Pt>,
   half: 'lower' | 'upper' = 'lower',
+  where = 'skirt',
 ): { skirtTop: number; skirtBottom: number; skirtCx: number; hemL: number; hemR: number; hemLY: number; hemRY: number; hemBandCx: number } | null {
   if (vertices.length === 0) return null;
   let skirtTop = Infinity;
   let skirtBottom = -Infinity;
-  for (const [, y] of vertices) {
+  for (const [i, [x, y]] of vertices.entries()) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      throw new Refusal([{ code: 'CLOTH_GEOMETRY', text: `${where}: vertex ${i} is (${x}, ${y}); required finite coordinates` }]);
+    }
     if (y < skirtTop) skirtTop = y;
     if (y > skirtBottom) skirtBottom = y;
   }
@@ -213,7 +251,13 @@ export function measureSkirtTriangles(
   }
   const skirtCx = totalArea2 > 1e-12 ? totalMx2 / totalArea2 : vertices.reduce((s, p) => s + p[0], 0) / vertices.length;
   const hemBandCx = bandArea2 > 1e-12 ? bandMx2 / bandArea2 : 0.5 * (hemL + hemR);
-  return { skirtTop, skirtBottom, skirtCx, hemL, hemR, hemLY, hemRY, hemBandCx };
+  const reading = { skirtTop, skirtBottom, skirtCx, hemL, hemR, hemLY, hemRY, hemBandCx };
+  for (const [field, value] of Object.entries({ yMid, totalArea2, totalMx2, bandArea2, bandMx2, ...reading })) {
+    if (!Number.isFinite(value)) {
+      throw new Refusal([{ code: 'CLOTH_GEOMETRY', text: `${where}: ${field} is ${value}; required a finite skirt measurement` }]);
+    }
+  }
+  return reading;
 }
 
 /**
@@ -313,6 +357,17 @@ export function buildClothTrack(
   p: Problems,
   plant?: ClothPlant,
 ): { doc: ClothTrackDocument; windows: ClothSwingWindow[] } {
+  if (!(Number.isFinite(meta.fps) && meta.fps > 0)) {
+    p.add('CLOTH_STEP', `${meta.source}: track rate is ${meta.fps} fps; required a positive finite frame rate`);
+  }
+  for (const f of rawFrames) {
+    for (const [field, value] of Object.entries(f)) {
+      if (!Number.isFinite(value)) {
+        p.add(field.startsWith('hip') || field === 'tiltDeg' ? 'CLOTH_HIP' : 'CLOTH_GEOMETRY', `${meta.source}, frame ${f.i} (t=${f.t}s): ${field} is ${value}; required a finite measurement`);
+      }
+    }
+  }
+  p.throwIfAny();
   const widths = rawFrames.map((f) => f.hipW).filter((w) => Number.isFinite(w) && w > 0);
   if (widths.length === 0) {
     p.add('CLOTH_HIP', `${meta.source} has no positive hip width across ${rawFrames.length} frame(s)`);
@@ -321,6 +376,10 @@ export function buildClothTrack(
   const hipWidth = median(widths);
   const originX = median(rawFrames.map((f) => f.hipX));
   const originY = median(rawFrames.map((f) => f.hipY));
+  if (![hipWidth, originX, originY].every(Number.isFinite)) {
+    p.add('CLOTH_HIP', `${meta.source}: median hip width ${hipWidth}, median hip origin (${originX}, ${originY}); required finite normalization values`);
+    p.throwIfAny();
+  }
   const normX = (x: number) => (x - originX) / hipWidth;
   const normY = (y: number) => (y - originY) / hipWidth;
 
@@ -345,15 +404,29 @@ export function buildClothTrack(
       skirt_bottom: Number(normY(f.skirtBottom).toFixed(5)),
     };
   });
+  for (const f of frames) {
+    for (const [field, value] of Object.entries(f)) {
+      if (!Number.isFinite(value)) p.add('CLOTH_GEOMETRY', `${meta.source}, frame ${f.i} (t=${f.t}s): normalized ${field} is ${value}; required a finite track value`);
+    }
+  }
+  p.throwIfAny();
 
   const n = frames.length;
   const times = frames.map((f) => f.t);
   const dts = times.slice(1).map((t, i) => t - times[i]!);
+  const badInterval = dts.findIndex((dt) => !(dt > 0 && Number.isFinite(dt)));
+  if (badInterval >= 0) {
+    throw new Refusal([{ code: 'CLOTH_STEP', text: `${meta.source}: frames ${badInterval} and ${badInterval + 1} have written times ${times[badInterval]}s and ${times[badInterval + 1]}s; required a positive finite interval` }]);
+  }
   const fpsEff = dts.length === 0 ? meta.fps : 1 / median(dts);
   const frameOf = (t: number) => Math.min(n, Math.max(0, Math.round((t - (times[0] ?? 0)) * fpsEff)));
   const swingWindows: ClothSwingWindow[] = [];
 
   if (windows !== undefined && windows.length > 0) {
+    if (!(Number.isFinite(fpsEff) && fpsEff > 0)) {
+      p.add('CLOTH_WINDOW', `${meta.source}: measured frame times give ${fpsEff} fps; window measurement requires a positive finite rate`);
+      p.throwIfAny();
+    }
     for (const w of windows) {
       const f0 = frameOf(w.from);
       const f1 = frameOf(w.to);
@@ -368,6 +441,7 @@ export function buildClothTrack(
       const f0 = frameOf(w.from);
       const f1 = frameOf(w.to);
       const fig: ClothFigures = clothFigures(hipSeries, hemSeries, f0, f1, CLOTH.stroke, plant?.lagSign ?? 1);
+      checkClothFigures(fig, `${meta.source}, window ${w.name} (${w.from}–${w.to}s)`);
       swingWindows.push({
         name: w.name,
         t: [w.from, w.to],
@@ -501,8 +575,9 @@ export function measureRigCloth(
   p.throwIfAny();
 
   const duration = anim!.timelines.duration;
-  const stepCount = Math.max(1, Math.round(duration * opts.fps));
+  const stepCount = clothStepCount(duration, opts.fps, opts.animation, opts.rigWhere);
   const dt = 1 / opts.fps;
+  checkClothPhysicsSteps(doc, dt, opts.rigWhere);
   const steps = Array.from({ length: stepCount }, () => dt);
   const poses: RawPose[] = [];
   poseRawAnimationEach(doc, opts.animation, steps, {}, 'animation', (pose) => poses.push(pose), opts.plant?.clock ?? physicsClockStep);
@@ -531,7 +606,7 @@ export function measureRigCloth(
     const tiltDeg = wrap(Math.atan2(-(lHip[1] - rHip[1]), lHip[0] - rHip[0]) * DEG);
 
     const { triangles, vertices } = poseSkirtFrame(pose, slotSet);
-    const m = measureSkirtTriangles(triangles, vertices, opts.plant?.half);
+    const m = measureSkirtTriangles(triangles, vertices, opts.plant?.half, `${opts.rigWhere}, frame ${i} (t=${t}s), slot(s) ${opts.skirtSlots.join(', ')}`);
     if (m === null) {
       p.add('CLOTH_EMPTY_FRAME', `frame ${i} (t=${t.toFixed(3)}s): slot(s) ${opts.skirtSlots.map((s) => `"${s}"`).join(', ')} drew no vertices`);
       return;
@@ -1116,6 +1191,10 @@ function readClothForFit(
   const base = readCloth(text, where);
   const raw = parseJson(text, where, 'CLOTH_JSON') as Record<string, unknown>;
   const dts = base.times.slice(1).map((t, i) => t - base.times[i]!);
+  const badDt = dts.findIndex((dt) => !(Number.isFinite(dt) && dt > 0));
+  if (badDt >= 0) {
+    throw new Refusal([{ code: 'CLOTH_FIT_WINDOWS', text: `${where}: frames ${badDt} and ${badDt + 1} have times ${base.times[badDt]}s and ${base.times[badDt + 1]}s; required a positive finite interval` }]);
+  }
   const fpsRaw = typeof raw.fps === 'number' && Number.isFinite(raw.fps) && raw.fps > 0 ? raw.fps : dts.length === 0 ? 24 : Number((1 / median(dts)).toFixed(3));
   const windows: ClothWindow[] = [];
   if (isObject(raw.skirtSwing)) {
@@ -1136,6 +1215,14 @@ function readClothForFit(
     }
   }
   return { ...base, fps: fpsRaw, dts, windows };
+}
+
+function checkClothFigures(fig: ClothFigures, where: string): void {
+  for (const [field, value] of Object.entries(fig)) {
+    if (value !== null && !Number.isFinite(value)) {
+      throw new Refusal([{ code: 'CLOTH_GEOMETRY', text: `${where}: ${field} is ${value}; required a finite cloth figure` }]);
+    }
+  }
 }
 
 /** Format a link parameter set for `CLOTH` stdout lines. */
@@ -1184,8 +1271,9 @@ export function fitSkirtPhysics(
   const anim = doc.animations[animIndex]!;
   const fps = ref.fps;
   const duration = anim.timelines.duration;
-  const stepCount = Math.max(1, Math.round(duration * fps));
+  const stepCount = clothStepCount(duration, fps, opts.animation, opts.rigWhere);
   const dt = 1 / fps;
+  checkClothPhysicsSteps(doc, dt, opts.rigWhere);
   const steps = Array.from({ length: stepCount }, () => dt);
   const nRig = stepCount + 1;
   const nRef = ref.times.length;
@@ -1226,6 +1314,7 @@ export function fitSkirtPhysics(
       continue;
     }
     const fig = clothFigures(ref.hip, ref.hem, f0Ref, f1Ref, CLOTH.stroke);
+    checkClothFigures(fig, `${refWhere}, window ${w.name} (${w.from}–${w.to}s)`);
     if (fig.swingRatio === null || !(fig.swingRatio > 0) || fig.overshoot === null) {
       p.add(
         'CLOTH_FIT_WINDOWS',
@@ -1355,7 +1444,7 @@ export function fitSkirtPhysics(
     tl.name !== null && fittedNames.has(tl.name) && (FITTED_PHYSICS_PROPS as readonly string[]).includes(tl.kind);
   const keptPhysByAnim = doc.animations.map((a) => (a.constraints.physicsKeyed ?? []).filter((tl) => !isFittedTimeline(tl)));
   const stepsByAnim = doc.animations.map((a) =>
-    a.timelines.duration > 0 ? Array.from({ length: Math.max(1, Math.round(a.timelines.duration * fps)) }, () => dt) : [],
+    Array.from({ length: clothStepCount(a.timelines.duration, fps, a.name, opts.rigWhere) }, () => dt),
   );
 
   let rigHipWidth = 0;
@@ -1437,8 +1526,13 @@ export function fitSkirtPhysics(
           }
           const rHip: Pt = [pr[0], -pr[1]];
           const lHip: Pt = [pl[0], -pl[1]];
-          rawHipX.push(0.5 * (rHip[0] + lHip[0]));
-          rawHipW.push(Math.hypot(lHip[0] - rHip[0], lHip[1] - rHip[1]));
+          const x = 0.5 * (rHip[0] + lHip[0]);
+          const width = Math.hypot(lHip[0] - rHip[0], lHip[1] - rHip[1]);
+          if (!Number.isFinite(x) || !Number.isFinite(width)) {
+            throw new Refusal([{ code: 'CLOTH_HIP', text: `frame ${i} (t=${i / fps}s): hip points "${rSpec}" and "${lSpec}" give midpoint x ${x} and width ${width}; required finite measurements` }]);
+          }
+          rawHipX.push(x);
+          rawHipW.push(width);
         }
 
         checkPoseFolds(pose);
@@ -1454,7 +1548,7 @@ export function fitSkirtPhysics(
         }
 
         const { triangles, vertices } = poseSkirtFrame(pose, slotSet);
-        const m = measureSkirtTriangles(triangles, vertices);
+        const m = measureSkirtTriangles(triangles, vertices, 'lower', `${opts.rigWhere}, candidate #${def.candidate}, frame ${i} (t=${i / fps}s), slot(s) ${skirtSlots.join(', ')}`);
         if (m === null) {
           throw new Refusal([{ code: 'CLOTH_EMPTY_FRAME', text: `frame ${i} (t=${(i / fps).toFixed(3)}s): slot(s) ${skirtSlots.map((s) => `"${s}"`).join(', ')} drew no vertices` }]);
         }
@@ -1488,6 +1582,9 @@ export function fitSkirtPhysics(
       }
       rigHipWidth = median(validWidths);
       originX = median(rawHipX);
+      if (!Number.isFinite(rigHipWidth) || !Number.isFinite(originX)) {
+        throw new Refusal([{ code: 'CLOTH_HIP', text: `${opts.rigWhere}: median hip width ${rigHipWidth}, median hip x ${originX}; required finite normalization values` }]);
+      }
       hipSeries = rawHipX.map((x) => Number(((x - originX) / rigHipWidth).toFixed(5)));
       renStroke =
         ref.unit === 'picture px' && opts.retargetScale !== undefined && opts.retargetScale !== null
@@ -1496,6 +1593,10 @@ export function fitSkirtPhysics(
     }
 
     const hemSeries = rawHemMidWorld.map((x) => Number(((x - originX) / rigHipWidth).toFixed(5)));
+    const badFrame = hemSeries.findIndex((hem, i) => !Number.isFinite(hem) || !Number.isFinite(hipSeries[i]));
+    if (badFrame >= 0) {
+      throw new Refusal([{ code: 'CLOTH_GEOMETRY', text: `${opts.rigWhere}, candidate #${def.candidate}, frame ${badFrame}: normalized hip x ${hipSeries[badFrame]} and hem x ${hemSeries[badFrame]}; required finite coordinates` }]);
+    }
     let totalScore = 0;
     let passes = 0;
     const checks = 3 * refWindows.length;
@@ -1503,6 +1604,7 @@ export function fitSkirtPhysics(
 
     for (const rw of refWindows) {
       const fig = clothFigures(hipSeries, hemSeries, rw.f0Rig, rw.f1Rig, renStroke);
+      checkClothFigures(fig, `${opts.rigWhere}, candidate #${def.candidate}, window ${rw.name} (${rw.from}–${rw.to}s)`);
       const lagBand: [number, number] = [
         Number((rw.lag - BARS.clothLag).toFixed(5)),
         Number((rw.lag + BARS.clothLag).toFixed(5)),
