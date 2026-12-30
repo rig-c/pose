@@ -27,9 +27,11 @@ type P2 = [number, number];
  * the upper arm, −1 clockwise. Out of reach (farther than l0 + l1, nearer than
  * |l0 − l1|, beyond a relative 1e-6) both point straight at the target and
  * `reached` is false; on the shoulder, where there is no direction, `upper` is
- * null. `reachLimit` puts a target inside first, so the raised solve always reaches.
+ * null. A link with no positive finite length likewise has no direction.
+ * `reachLimit` puts a target inside first, so the raised solve always reaches.
  */
 export function twoBone(shoulder: P2, target: P2, l0: number, l1: number, side: 1 | -1): { upper: number; fore: number; reached: boolean } | { upper: null; reached: false } {
+  if (!Number.isFinite(l0) || !Number.isFinite(l1) || l0 <= 0 || l1 <= 0) return { upper: null, reached: false };
   const dx = target[0] - shoulder[0];
   const dy = target[1] - shoulder[1];
   const d = Math.hypot(dx, dy);
