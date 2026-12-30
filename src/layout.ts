@@ -64,40 +64,25 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import type { Body18 } from './joints.ts';
+import { drawnOf, restLength, runsOf, type Joints } from './layout-depth.ts';
+import type { LayoutTarget, LayoutPlacement, Layout, LayoutGroup, GroupOrder } from './layout-report.ts';
 import { segmentDepth } from './depth.ts';
-import type { DrawOrderKey, DrawOrderOffset, DrawOrderReading } from './draworder.ts';
+import type { DrawOrderOffset, DrawOrderReading } from './draworder.ts';
 import type { JointMap, Rest } from './map.ts';
-import { DEPTH_SEGMENTS, type DepthSegment, type FrameDepth, type Joint } from './pose.ts';
+import { DEPTH_SEGMENTS, type DepthSegment, type FrameDepth } from './pose.ts';
 import { isObject, parseJson, Problems, refuseUnknownKeys, typeName } from './problems.ts';
 import { keyAtFrame } from './switch.ts';
-import { groupName, LAYOUT_DEPTHS, sameList, stringList, type LayoutAgainst, type LayoutBinding, type LayoutDepth } from './layoutmap.ts';
+import { groupName, LAYOUT_DEPTHS, sameList, stringList, type LayoutBinding } from './layoutmap.ts';
 
+export { groupLines, groupsReport } from './layout-report.ts';
+export type { LayoutTarget, LayoutPlacement, Layout, LayoutGroup, GroupOrder } from './layout-report.ts';
 export { groupName, LAYOUT_AGAINST, LAYOUT_DEPTHS, readLayoutBindings, type LayoutAgainst, type LayoutBinding, type LayoutDepth } from './layoutmap.ts';
 
 export const LAYOUT_FILE = 'layout.json';
 export const LAYOUT_SPEC = 'rig-parts-layout/1';
 /** √(1 − 0.95²): what a segment inside the flat band can hide, per unit of its rest length (the legs' tie, #281). */
 const TIE_PER_LENGTH = Math.sqrt(1 - 0.95 * 0.95);
-/** The group lines' cap, characters (the DRAWORDER lines'). */
-const LINE_MAX = 260;
 
-export type LayoutTarget = { limb: string } | { part: string };
-export interface LayoutPlacement {
-  limb: string;
-  parts: string[];
-  before?: LayoutTarget;
-  after?: LayoutTarget;
-  slots: string[];
-  target_slots: string[];
-}
-export interface Layout {
-  /** The companion's path, and the SHA-256 of its bytes. */
-  path: string;
-  sha256: string;
-  setup: string[];
-  placements: LayoutPlacement[];
-}
 const sha = (b: Uint8Array | string): string => createHash('sha256').update(b).digest('hex');
 const targetText = (t: LayoutTarget): string => ('limb' in t ? `limb "${t.limb}"` : `part "${t.part}"`);
 
@@ -189,21 +174,6 @@ function adjacencyProblems(p: Problems, layout: Layout, names: readonly string[]
   }
 }
 
-/** A bound group, resolved: its blocks in the setup order, and the two arrangements. */
-export interface LayoutGroup {
-  limb: string;
-  parts: string[];
-  depth: LayoutDepth;
-  against: LayoutAgainst;
-  /** Where the producer put the group at setup; null when no layout declares a target. */
-  setup: 'before' | 'after' | null;
-  slots: string[];
-  target: string[];
-  keyed: boolean;
-  /** √(1 − 0.95²) × the forearm's rest length, px; null where it is never read. */
-  tie: number | null;
-  why?: string;
-}
 interface Resolved {
   group: LayoutGroup;
   /** Offsets with the group in front of its target, and behind it; empty = the setup order. */
@@ -314,46 +284,6 @@ export function resolveGroups(layout: Layout, bindings: readonly LayoutBinding[]
   }
   return { groups, problems: p };
 }
-
-type Joints = Partial<Record<Body18, Joint>>;
-const drawnOf = (j: Joints, s: DepthSegment): number | null => {
-  const [a, b] = DEPTH_SEGMENTS[s].map((n) => j[n]);
-  return a?.at === undefined || b?.at === undefined || a.state === 'missing' || b.state === 'missing' ? null : Math.hypot(b.at[0] - a.at[0], b.at[1] - a.at[1]);
-};
-
-/** The segment's rest length as the depth states it (drawn ÷ ratio), the median over the frames that name it; null where none does. */
-function restLength(track: readonly Joints[], depth: ReadonlyArray<FrameDepth | undefined>, s: DepthSegment): number | null {
-  const vals = track.flatMap((j, i) => {
-    const d = depth[i]?.[s];
-    const len = drawnOf(j, s);
-    return d === undefined || !(d.ratio > 0) || len === null ? [] : [len / d.ratio];
-  });
-  if (vals.length === 0) return null;
-  vals.sort((x, y) => x - y);
-  const m = vals.length >> 1;
-  return vals.length % 2 === 1 ? vals[m]! : (vals[m - 1]! + vals[m]!) / 2;
-}
-
-/** One group's readable frames in the chosen order (including held ties), and unread.
- * Missing depth can hold an emitted pelvis order but stays unread, outside front/back runs. */
-export interface GroupOrder extends LayoutGroup {
-  front: Array<[number, number]>;
-  back: Array<[number, number]>;
-  frames: { front: number; back: number; unread: number };
-  /** Each frame's depth, px (+ toward the camera; rounded to 0.01), null where the segment is not named. */
-  depthPx: Array<number | null>;
-}
-
-const runsOf = (on: readonly boolean[]): Array<[number, number]> => {
-  const out: Array<[number, number]> = [];
-  on.forEach((v, f) => {
-    if (!v) return;
-    const last = out[out.length - 1];
-    if (last !== undefined && last[1] === f - 1) last[1] = f;
-    else out.push([f, f]);
-  });
-  return out;
-};
 
 /** #431: absent layout is an explicit not-keyed reading, never a guessed target or depth source. */
 export function missingLayoutGroups(map: JointMap, rest: Rest, order: ReadonlyArray<{ name: string; bone: string }>, frames: number): GroupOrder[] {
@@ -466,25 +396,4 @@ export function keyGroups(legs: DrawOrderReading, resolved: readonly Resolved[],
     }
   }
   return { reading: { ...legs, keys }, groups };
-}
-
-const spanText = (runs: ReadonlyArray<[number, number]>): string => runs.map(([a, b]) => (a === b ? `${a}` : `${a}–${b}`)).join(', ');
-
-/** The group lines: one per group, keyed or not, cut to 260 characters (the report's `drawOrder.groups` carries every run). */
-export function groupLines(groups: readonly GroupOrder[], keys: readonly DrawOrderKey[], prefix = 'DRAWORDER '): string[] {
-  return groups.map((g) => {
-    if (!g.keyed && g.target.length === 0) return `${prefix}${g.limb} / ${g.against} by ${g.depth} not keyed: ${g.why}`.slice(0, LINE_MAX);
-    const head = `${prefix}${groupName(g)} by ${g.depth} against the ${g.against} ("${g.target.join('", "')}", the group ${g.setup} it at setup; tie ${g.tie === null ? 'none' : `${g.tie} px`})`;
-    if (!g.keyed) return `${head} not keyed: ${g.why}`.slice(0, LINE_MAX);
-    const tail = `; behind on ${g.frames.back}, unread on ${g.frames.unread}; ${keys.length} key(s) in the timeline`;
-    let runs = g.front.length;
-    const line = (n: number) => `${head}: in front on ${g.frames.front} of ${g.frames.front + g.frames.back + g.frames.unread} frame(s)${g.front.length === 0 ? '' : ` (${spanText(g.front.slice(0, n))}${n < g.front.length ? `, … +${g.front.length - n} more in the report's drawOrder.groups` : ''})`}${tail}`;
-    while (runs > 1 && line(runs).length > LINE_MAX) runs--;
-    return line(runs).slice(0, LINE_MAX);
-  });
-}
-
-/** The report's `drawOrder.groups` and `drawOrder.layout`: each group without its per-frame depth list. */
-export function groupsReport(layout: Layout | null, groups: readonly GroupOrder[]): { layout?: { path: string; sha256: string }; groups: Array<Omit<GroupOrder, 'depthPx'>> } {
-  return { ...(layout === null ? {} : { layout: { path: layout.path, sha256: layout.sha256 } }), groups: groups.map(({ depthPx: _d, ...g }) => g) };
 }
