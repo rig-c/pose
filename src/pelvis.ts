@@ -49,146 +49,17 @@
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { readPlate, type Plate } from '@rig-c/core/plate';
-import type { Body18 } from './joints.ts';
+import { type Body18 } from './joints.ts';
 import { personTrack, readPoseSequence, writePoseSequence, type Joint, type PelvisSource, type PoseSequence } from './pose.ts';
-import { isObject, parseJson, Problems, refuseUnknownKeys, typeName } from './problems.ts';
+import { Problems } from './problems.ts';
 import { pictureAngle, wrap } from './retarget.ts';
 import { makeOutDirs, planOutDirs } from './outdir.ts';
+import { type Pt, type RGB, type PelvisMode, PELVIS_MODES, FIGURE_DIFF, GARMENT_DIFF, HOLD, DITHER_RADIUS, MAX_TILT, MIN_COVER, MAX_RMS, ARM_RADIUS, MIN_SPAN, CUE_SPREAD, LEG_AT, LEAVE, type Reading, type CueTilts, type CueDetail, type Frame, diff, median, frameOf, fitLine } from './pelvis-frame.ts';
+import { toBandTop, notTheBand } from './pelvis-band.ts';
+import { readPelvisKeys } from './pelvis-keys.ts';
 
-type Pt = [number, number];
-type RGB = [number, number, number];
-
-/** The two readers. */
-export const PELVIS_MODES = ['silhouette', 'waistband', 'below-cover'] as const;
-export type PelvisMode = (typeof PELVIS_MODES)[number];
-export const PELVIS_KEYS_SPEC = 'rig-pose-pelvis-keys/1';
-
-/** A pixel is the figure's when a channel differs from the background colour's by more than this (0–255). */
-export const FIGURE_DIFF = 64;
-/** A pixel carries the garment's colour when no channel differs from it by more than this. */
-export const GARMENT_DIFF = 40;
-/** A garment's colour holds on a patch when at least this share of its pixels carry it (within `GARMENT_DIFF`). */
-export const HOLD = 0.75;
-/** A garment that does not hold pixel by pixel is read through the mean of the square window this many px either side of a pixel (5×5: a 4×4 ordered dither's period and a pixel more). */
-export const DITHER_RADIUS = 2;
-/** The silhouette reader scores lines within this many degrees of level. */
-export const MAX_TILT = 40;
-/** A line is read when it covers at least this share of the hip span's columns. */
-export const MIN_COVER = 0.6;
-/** ... and its pixels lie within this many px (root mean square) of the fitted line. */
-export const MAX_RMS = 2.5;
-/** A forearm is masked within this share of the hip span of its segment (at least 3 px), a hand within 1.5 times it of the wrist. */
-export const ARM_RADIUS = 0.15;
-/** Hips closer than this in the picture, px, have no span to read across (a figure seen side-on). */
-export const MIN_SPAN = 6;
-/** The band's top is taken above the scan's tops only when their climbs to it differ by more than this many rows (rig-c/pose#318): each end of a clean edge's climb is found to a row. */
-export const CLIMB_SPREAD = 2;
-/** The band's top is climbed against at most this many garment colours (rig-c/pose#318): a paletted garment's own, or a painted one's fullest cells. */
-export const MAX_CLOTH = 16;
-/** rig-c/pose#342: the below-cover cues read the same line when their tilts lie within this many degrees (max − min). */
-export const CUE_SPREAD = 8;
-/** ... a leg's colour is sampled this far along its thigh, hip → knee. */
-export const LEG_AT = 0.7;
-/** ... the hem and a thigh root are where the garment stops for this many px (rows, or along the thigh) in a row. */
-export const LEAVE = 3;
-
-/**
- * One frame's reading: the tilt (Spine degrees, r_hip → l_hip), or why it was declined. A waistband
- * read through the window mean says so (`mean`), and one whose colour was found below the hips says
- * how far (`below`, px); one whose band top lay above the colour's edge in some columns says how many (`raised`, #318).
- */
-export type Reading = { tilt: number; cover: number; rms: number; mean?: true; below?: number; raised?: number; cues?: CueTilts } | { kind: string; why: string };
-
-/**
- * rig-c/pose#342: the below-cover cues of one frame, Spine degrees r_hip → l_hip; null where the cue was not read. `band` is
- * "covered" when something other than the ground lies over the band's top. `hips` is the keypoints' line: reported, not fitted.
- */
-export interface CueTilts {
-  hem: number | null;
-  roots: number | null;
-  band: number | 'covered' | null;
-  hips: number;
-}
-
-/** rig-c/pose#342: a below-cover reading's figures and points (the picture's), and why each cue not read was not. */
-export interface CueDetail {
-  tilts: CueTilts;
-  why: { hem?: string; roots?: string; band?: string };
-  garment: RGB;
-  legs: { r: RGB | null; l: RGB | null };
-  hem: { pts: Pt[]; fit: { m: number; q: number; rms: number } | null };
-  roots: { r: Pt | null; l: Pt | null; paths: Array<[Pt, Pt]> };
-  band: { m: number; q: number } | null;
-}
-
-/** The frame as RGB over white, its background colour, and which pixels are masked (forearms, hands). */
-interface Frame {
-  w: number;
-  h: number;
-  rgb: (x: number, y: number) => RGB;
-  bg: RGB;
-  masked: (x: number, y: number) => boolean;
-}
-
-const diff = (a: RGB, b: RGB) => Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]), Math.abs(a[2] - b[2]));
-const median = (xs: number[]) => {
-  const s = [...xs].sort((a, b) => a - b);
-  const m = s.length >> 1;
-  return s.length % 2 === 1 ? s[m]! : (s[m - 1]! + s[m]!) / 2;
-};
-
-/** Distance from p to the segment a → b. */
-function toSegment(p: Pt, a: Pt, b: Pt): number {
-  const dx = b[0] - a[0];
-  const dy = b[1] - a[1];
-  const len2 = dx * dx + dy * dy;
-  const u = len2 < 1e-12 ? 0 : Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2));
-  return Math.hypot(p[0] - (a[0] + u * dx), p[1] - (a[1] + u * dy));
-}
-
-function frameOf(plate: Plate, arms: Array<[Pt, Pt]>, radius: number): Frame {
-  const { width: w, height: h, data } = plate;
-  const rgb = (x: number, y: number): RGB => {
-    const i = (y * w + x) * 4;
-    const a = data[i + 3]! / 255;
-    return [data[i]! * a + 255 * (1 - a), data[i + 1]! * a + 255 * (1 - a), data[i + 2]! * a + 255 * (1 - a)];
-  };
-  // The background: the median of the border pixels, channel by channel.
-  const border: RGB[] = [];
-  for (let x = 0; x < w; x++) border.push(rgb(x, 0), rgb(x, h - 1));
-  for (let y = 1; y < h - 1; y++) border.push(rgb(0, y), rgb(w - 1, y));
-  const bg: RGB = [0, 1, 2].map((c) => median(border.map((p) => p[c]!))) as RGB;
-  const masked = (x: number, y: number) => arms.some(([e, wr]) => toSegment([x, y], e, wr) <= radius || Math.hypot(x - wr[0], y - wr[1]) <= 1.5 * radius);
-  return { w, h, rgb, bg, masked };
-}
-
-/** Least squares y = m·x + q, one pass rejecting points beyond 3 MADs (at least 0.5 px), refitted. */
-function fitLine(pts: Pt[]): { m: number; q: number; rms: number; kept: Pt[] } | null {
-  const fit = (ps: Pt[]) => {
-    const n = ps.length;
-    const sx = ps.reduce((s, p) => s + p[0], 0) / n;
-    const sy = ps.reduce((s, p) => s + p[1], 0) / n;
-    let sxx = 0;
-    let sxy = 0;
-    for (const p of ps) {
-      sxx += (p[0] - sx) ** 2;
-      sxy += (p[0] - sx) * (p[1] - sy);
-    }
-    if (sxx < 1e-9) return null;
-    const m = sxy / sxx;
-    return { m, q: sy - m * sx };
-  };
-  if (pts.length < 3) return null;
-  const f0 = fit(pts);
-  if (f0 === null) return null;
-  const res = pts.map((p) => p[1] - (f0.m * p[0] + f0.q));
-  const mad = Math.max(0.5, median(res.map((r) => Math.abs(r - median(res)))));
-  const kept = pts.filter((_, i) => Math.abs(res[i]! - median(res)) <= 3 * mad);
-  const f1 = kept.length >= 3 ? fit(kept) : null;
-  if (f1 === null) return null;
-  const rms = Math.sqrt(kept.reduce((s, p) => s + (p[1] - (f1.m * p[0] + f1.q)) ** 2, 0) / kept.length);
-  return { ...f1, rms, kept };
-}
+export { PELVIS_MODES, type PelvisMode, PELVIS_KEYS_SPEC, FIGURE_DIFF, GARMENT_DIFF, HOLD, DITHER_RADIUS, MAX_TILT, MIN_COVER, MAX_RMS, ARM_RADIUS, MIN_SPAN, CLIMB_SPREAD, MAX_CLOTH, CUE_SPREAD, LEG_AT, LEAVE, type Reading, type CueTilts, type CueDetail } from './pelvis-frame.ts';
+export { readPelvisKeys } from './pelvis-keys.ts';
 
 /** The picture slope of a line, as the tilt: Spine degrees of the direction from the figure's right hip toward its left. */
 function tiltOf(m: number, rHip: Pt, lHip: Pt): number {
@@ -201,8 +72,9 @@ function tiltOf(m: number, rHip: Pt, lHip: Pt): number {
  * already undone). Pure: the same plate and joints read the same tilt.
  */
 export function readPelvis(plate: Plate, joints: Partial<Record<Body18, Joint>>, mode: PelvisMode): Reading {
+  if (!PELVIS_MODES.includes(mode)) throw new Error(`PELVIS_MODE: got "${mode}", expected ${PELVIS_MODES.join(', ')}`);
   const pt = (n: Body18): Pt | null => {
-    const j = joints[n];
+    const j = Object.hasOwn(joints, n) ? joints[n] : undefined;
     return j === undefined || j.state === 'missing' || j.at === undefined ? null : [j.at[0], j.at[1]];
   };
   const rHip = pt('r_hip');
@@ -234,7 +106,7 @@ export function readPelvis(plate: Plate, joints: Partial<Record<Body18, Joint>>,
 export function readBelowCover(plate: Plate, joints: Partial<Record<Body18, Joint>>): { reading: Reading; detail: CueDetail | null } {
   const reading = readPelvis(plate, joints, 'below-cover');
   const pt = (n: Body18): Pt | null => {
-    const j = joints[n];
+    const j = Object.hasOwn(joints, n) ? joints[n] : undefined;
     return j === undefined || j.state === 'missing' || j.at === undefined ? null : [j.at[0], j.at[1]];
   };
   const rHip = pt('r_hip');
@@ -403,194 +275,6 @@ function waistband(f: Frame, c: Pt, span: number, x0: number, x1: number, cols: 
   if (off !== null) return off;
   if (out !== undefined) out.fit = { m: fit.m, q: fit.q };
   return { tilt: tiltOf(fit.m, rHip, lHip), cover: share, rms: fit.rms, ...(isMean ? { mean: true as const } : {}), ...(below > 0 ? { below } : {}), ...(raised > 0 ? { raised } : {}) };
-}
-
-/**
- * rig-c/pose#318: the band's top edge, the topmost garment boundary in each column. The three-row test misses garment
- * above the row it finds when a strip of it is too thin to carry the colour three rows deep (through the window mean,
- * a strip between two ink lines never does), so the tops step between a strip's top line and the cloth under its lower
- * line. The garment's colours are the picture's own: the pixels of three rows in each column `DITHER_RADIUS + 1` below
- * the row the scan found, clear of the edge's blend (an outline there would lend the colour above to the garment). The
- * thing above has one colour, `a`: the median, over the columns read, of the rows from the scan's top down to
- * `3 · (DITHER_RADIUS + 1)` above the topmost top — clear of the edge's blend, an outline and a window, and by area, so
- * a line crossing it or a tilted band's outline in a few of its rows does not move it. From each top
- * the column is followed up, pixel by pixel, while a pixel is no nearer to `a` than to the nearest garment pixel (cloth
- * of any shade, and the ink lines on it, are); a climb that reaches the scan's top or a forearm does not see the top.
- * The band's top is the topmost cloth pixel on the path (within `GARMENT_DIFF` of a garment pixel), from where the climb
- * stopped down to the scan's three rows: an outline above it, or a line leaving the band upward, is ink, not garment;
- * a thin strip's cloth between its two lines is garment. A clean edge climbs
- * about the same rows in every column — the distance between two boundaries each found to a row — so only when the
- * climbs differ by more than `CLIMB_SPREAD` rows (90th less 10th percentile) do the columns take their topmost garment
- * row — and a column whose top was not seen is then not read, since its scan top is the lower level; otherwise the
- * tops stay exactly as read. Nothing is done when the colour above is the garment's (its median
- * within `GARMENT_DIFF`). Rewrites `tops` in place; returns how many moved.
- */
-function toBandTop(f: Frame, tops: Pt[], g: RGB, top: number, colourAt: (x: number, y: number) => RGB | null): number {
-  if (tops.length === 0) return 0;
-  const lift = DITHER_RADIUS + 1;
-  const ya = Math.min(...tops.map((p) => p[1])) - 3 * lift;
-  if (ya < top) return 0;
-  // The garment's colours, at most `MAX_CLOTH`: a paletted garment's few, as they are; a painted one's many, as the mean
-  // colours of the `MAX_CLOTH` fullest cells of a `GARMENT_DIFF / 2` grid (first filled first among equals). The climb
-  // compares each pixel against them all, so their number is bounded whatever the span.
-  const exact = new Map<string, RGB>();
-  const cells = new Map<string, { s: RGB; n: number }>();
-  const step = GARMENT_DIFF / 2;
-  for (const [x, y0] of tops) {
-    for (let k = 0; k < 3; k++) {
-      const y = y0 + lift + k;
-      if (y < 0 || y >= f.h || f.masked(x, y)) continue;
-      const p = f.rgb(x, y);
-      if (exact.size <= MAX_CLOTH) exact.set(p.join(','), p);
-      const key = p.map((v) => Math.floor(v / step)).join(',');
-      const c = cells.get(key);
-      if (c === undefined) cells.set(key, { s: [p[0], p[1], p[2]], n: 1 });
-      else {
-        c.s[0] += p[0];
-        c.s[1] += p[1];
-        c.s[2] += p[2];
-        c.n++;
-      }
-    }
-  }
-  const cloth: RGB[] = exact.size <= MAX_CLOTH ? [...exact.values()] : [...cells.values()].sort((u, v) => v.n - u.n).slice(0, MAX_CLOTH).map((c) => [c.s[0] / c.n, c.s[1] / c.n, c.s[2] / c.n]);
-  if (cloth.length === 0) return 0;
-  // The colour above: the median of the region, channel by channel, read twice over it rather than held.
-  const a = regionMedian((visit) => {
-    for (const [x] of tops) {
-      for (let y = top; y <= ya; y++) {
-        const p = f.masked(x, y) ? null : colourAt(x, y);
-        if (p !== null) visit(p);
-      }
-    }
-  });
-  if (a === null) return 0;
-  if (diff(a, g) <= GARMENT_DIFF) return 0;
-  const nearest = (p: RGB, cs: RGB[]) => Math.min(...cs.map((q) => diff(p, q)));
-  const climbs = tops.map(([x, y0]) => {
-    let y = y0;
-    while (true) {
-      if (y - 1 < top || f.masked(x, y - 1)) return null;
-      const p = f.rgb(x, y - 1);
-      if (diff(p, a) < nearest(p, cloth)) break;
-      y--;
-    }
-    // The band's top: the topmost cloth pixel on the path, from where the climb stopped down to the scan's three rows.
-    for (let v = y; v <= y0 + 2; v++) if (v < f.h && nearest(f.rgb(x, v), cloth) <= GARMENT_DIFF) return y0 - v;
-    return null;
-  });
-  const ks = climbs.filter((k): k is number => k !== null).sort((p, q) => p - q);
-  if (ks.length === 0) return 0;
-  const rank = (q: number) => ks[Math.min(ks.length - 1, Math.max(0, Math.ceil(q * ks.length) - 1))]!;
-  if (rank(0.9) - rank(0.1) <= CLIMB_SPREAD) return 0;
-  let moved = 0;
-  const read = tops.flatMap((t, i): Pt[] => {
-    const k = climbs[i];
-    if (k === null || k === undefined) return [];
-    if (k !== 0) moved++;
-    return [[t[0], t[1] - k]];
-  });
-  tops.splice(0, tops.length, ...read);
-  return moved;
-}
-
-/**
- * The median, channel by channel, of the colours a region yields (`median`'s value: the middle one, or the mean of the
- * two middle ones), without holding them: a first pass counts each channel's values by whole step (0–255), which names
- * the step the middle rank falls in; a second keeps only the values in that step, as distinct values and counts. Memory
- * is the 256 counts and the distinct values of one step. Null for an empty region.
- */
-function regionMedian(each: (visit: (p: RGB) => void) => void): RGB | null {
-  const bin = (v: number) => Math.max(0, Math.min(255, Math.floor(v)));
-  const hist = [new Float64Array(256), new Float64Array(256), new Float64Array(256)];
-  let n = 0;
-  each((p) => {
-    n++;
-    for (let k = 0; k < 3; k++) hist[k]![bin(p[k]!)]!++;
-  });
-  if (n === 0) return null;
-  const m = n >> 1;
-  const ranks = n % 2 === 1 ? [m] : [m - 1, m];
-  // For each channel and rank: the step it falls in and its rank within the step.
-  const want = [0, 1, 2].map((k) => ranks.map((r) => {
-    let below = 0;
-    for (let b = 0; b < 256; b++) {
-      const c = hist[k]![b]!;
-      if (r < below + c) return { b, r: r - below };
-      below += c;
-    }
-    throw new Error('unreachable: a rank beyond the count');
-  }));
-  const kept = [0, 1, 2].map(() => new Map<number, Map<number, number>>());
-  for (let k = 0; k < 3; k++) for (const w of want[k]!) kept[k]!.set(w.b, new Map());
-  each((p) => {
-    for (let k = 0; k < 3; k++) {
-      const vs = kept[k]!.get(bin(p[k]!));
-      if (vs !== undefined) vs.set(p[k]!, (vs.get(p[k]!) ?? 0) + 1);
-    }
-  });
-  const at = (k: number, w: { b: number; r: number }) => {
-    let below = 0;
-    for (const [v, c] of [...kept[k]!.get(w.b)!.entries()].sort((u, z) => u[0] - z[0])) {
-      if (w.r < below + c) return v;
-      below += c;
-    }
-    throw new Error('unreachable: a rank beyond the step');
-  };
-  return [0, 1, 2].map((k) => {
-    const vs = want[k]!.map((w) => at(k, w));
-    return vs.length === 1 ? vs[0]! : (vs[0]! + vs[1]!) / 2;
-  }) as RGB;
-}
-
-/**
- * rig-c/pose#318: the edge the waistband reader fitted is declined when it cuts across the band instead of running
- * along it — a fold's edge under a band the colour test passed over. Above the edge, in each column read, the colour
- * `DITHER_RADIUS + 1` rows up (past the outline and the window's blend) is followed up while it holds within
- * `GARMENT_DIFF`; where it stops is the band's top. When at least `MIN_COVER` of the columns read show such a band (not
- * the ground, not open up to the scan's top), its top is fitted as a line. The two lines bound a strip of thickness
- * `ta` and `tb` at the read columns' ends. A line inside a band of thickness t across a width W departs from the band's
- * direction by at most atan(t / W); an edge whose strip more than doubles across the hips (|ta − tb| > min(ta, tb)), or
- * crosses the band's top, cuts across the garment instead of running along the band.
- *
- * Null when the edge is the band's (or nothing above it is a band to hold it to).
- */
-function notTheBand(f: Frame, fit: { m: number; q: number }, tops: Pt[], top: number, colourAt: (x: number, y: number) => RGB | null): Reading | null {
-  const edgeAt = (x: number) => fit.m * x + fit.q;
-  const bandTops: Pt[] = [];
-  for (const [x, y] of tops) {
-    const s = y - (DITHER_RADIUS + 1);
-    if (s < top || f.masked(x, s)) continue;
-    const c0 = colourAt(x, s);
-    if (c0 === null || diff(c0, f.bg) <= FIGURE_DIFF) continue;
-    let v = s;
-    let closed = false;
-    while (v - 1 >= top) {
-      if (f.masked(x, v - 1)) break;
-      const p = colourAt(x, v - 1);
-      if (p === null) break;
-      if (diff(p, c0) > GARMENT_DIFF) {
-        closed = true;
-        break;
-      }
-      v--;
-    }
-    if (closed) bandTops.push([x, v]);
-  }
-  if (bandTops.length < MIN_COVER * tops.length) return null;
-  const band = fitLine(bandTops);
-  if (band === null || band.rms > MAX_RMS) return null;
-  const xa = Math.min(...tops.map((p) => p[0]));
-  const xb = Math.max(...tops.map((p) => p[0]));
-  const ta = edgeAt(xa) - (band.m * xa + band.q);
-  const tb = edgeAt(xb) - (band.m * xb + band.q);
-  if (Math.abs(ta - tb) <= Math.min(ta, tb)) return null;
-  const deg = (m: number) => Math.atan(m) * (180 / Math.PI);
-  const allow = Math.max(0, Math.min(ta, tb));
-  return {
-    kind: 'edge leaves the band',
-    why: `the garment's edge fitted across the hips runs ${Math.abs(deg(fit.m) - deg(band.m)).toFixed(1)}° from the top of the band above it (${bandTops.length} of ${tops.length} columns; the band ${ta.toFixed(1)} px thick at x ${xa} and ${tb.toFixed(1)} px at x ${xb}); an edge inside a band ${allow.toFixed(1)} px thick at its thinnest departs from it by at most ${deg(allow / (xb - xa)).toFixed(1)}° across the ${xb - xa} px read, so this edge cuts across the garment (a fold), not along the band`,
-  };
 }
 
 /**
@@ -780,63 +464,6 @@ function belowCover(f: Frame, c: Pt, span: number, x0: number, x1: number, cols:
   return { reading: { tilt, cover: hemPts.length / cols, rms: hemFit?.rms ?? 0, mean: true, cues: tilts }, detail };
 }
 
-/**
- * `rig-pose-pelvis-keys/1`: `{ spec, keys: [{ frame, deg }], note? }` — frames of the
- * sequence, strictly increasing, within its span [0, frames − 1]; `deg` the tilt in
- * the track's sense (Spine degrees of r_hip → l_hip, about 0 for a figure facing
- * the camera). The tilt on every frame: linear between keys, the short way round,
- * held outside.
- *
- * A frame may be fractional (rig-c/pose#294): a scan interpolated from drawn keys
- * puts them between its frames (k × 4.75 for 8 keys over 38 frames), and a key
- * rounded onto the grid moves up to half a frame and bends the tilt between. A
- * fractional frame is a value of the same key, so the format stays /1; a reader
- * from before #294 refuses it by name (`"frame" is number 4.75; it must be a frame
- * index in [0, N]`) rather than misreading it. An integer frame interpolates
- * exactly as before.
- */
-export function readPelvisKeys(text: string, where: string, frames: number): number[] {
-  const doc = parseJson(text, where, 'PELVIS_KEYS');
-  const p = new Problems();
-  const shape = `{ "spec": "${PELVIS_KEYS_SPEC}", "keys": [{ "frame", "deg" }], "note"? }`;
-  if (!isObject(doc)) {
-    p.add('PELVIS_KEYS', `${where} is ${typeName(doc)}; it must be ${shape}`);
-    p.throwIfAny();
-    throw new Error('unreachable');
-  }
-  refuseUnknownKeys(p, 'PELVIS_KEYS', where, doc, ['spec', 'keys', 'note']);
-  if (doc.spec !== PELVIS_KEYS_SPEC) p.add('PELVIS_KEYS', `${where} "spec" is ${typeName(doc.spec)}; it must be "${PELVIS_KEYS_SPEC}"`);
-  if ('note' in doc && typeof doc.note !== 'string') p.add('PELVIS_KEYS', `${where} "note" is ${typeName(doc.note)}; it must be a string`);
-  const keys: Array<{ frame: number; deg: number }> = [];
-  if (!Array.isArray(doc.keys) || doc.keys.length === 0) p.add('PELVIS_KEYS', `${where} "keys" is ${typeName(doc.keys)}; it must be a non-empty array of { frame, deg }`);
-  else doc.keys.forEach((k: unknown, i: number) => {
-    const kw = `${where} keys[${i}]`;
-    if (!isObject(k)) {
-      p.add('PELVIS_KEYS', `${kw} is ${typeName(k)}; a key is { frame, deg }`);
-      return;
-    }
-    refuseUnknownKeys(p, 'PELVIS_KEYS', kw, k, ['frame', 'deg']);
-    // rig-c/pose#294: any finite frame within the span, fractional or not; one outside it is refused naming the key and the span.
-    const okF = typeof k.frame === 'number' && Number.isFinite(k.frame) && k.frame >= 0 && k.frame <= frames - 1;
-    const okD = typeof k.deg === 'number' && Number.isFinite(k.deg) && k.deg > -180 && k.deg <= 180;
-    if (!okF) p.add('PELVIS_KEYS', `${kw} "frame" is ${typeName(k.frame)}; it must be a frame index in [0, ${frames - 1}]`);
-    if (!okD) p.add('PELVIS_KEYS', `${kw} "deg" is ${typeName(k.deg)}; it must be Spine degrees in (-180, 180] (r_hip → l_hip, counter-clockwise, y up)`);
-    if (!okF || !okD) return;
-    const prev = keys[keys.length - 1];
-    if (prev !== undefined && (k.frame as number) <= prev.frame) p.add('PELVIS_KEYS', `${kw} "frame" is ${k.frame as number}, not after the key before it (${prev.frame}); frames strictly increase`);
-    else keys.push({ frame: k.frame as number, deg: k.deg as number });
-  });
-  p.throwIfAny();
-  return Array.from({ length: frames }, (_, i) => {
-    const after = keys.findIndex((k) => k.frame >= i);
-    if (after < 0) return keys[keys.length - 1]!.deg;
-    const b = keys[after]!;
-    if (b.frame === i || after === 0) return b.deg;
-    const a = keys[after - 1]!;
-    return wrap(a.deg + ((i - a.frame) / (b.frame - a.frame)) * wrap(b.deg - a.deg));
-  });
-}
-
 export interface PelvisArgs {
   pose: string;
   out: string;
@@ -875,6 +502,10 @@ function viaNote(readings: Reading[]): string {
 
 /** The sequence with the track: the one person, `pelvisTilt` on every frame, `pelvisSource`. */
 export function withPelvis(seq: PoseSequence, person: string, tilt: ReadonlyArray<number | null>, source: PelvisSource): PoseSequence {
+  if (tilt.length !== seq.frames.length) throw new Error(`PELVIS_TRACK: got ${tilt.length} tilts for ${seq.frames.length} frames`);
+  for (const [i, value] of tilt.entries()) {
+    if (value !== null && !Number.isFinite(value)) throw new Error(`PELVIS_TRACK: frame ${i} tilt is ${value}, expected finite degrees or null`);
+  }
   return {
     ...seq,
     pelvisSource: source,
