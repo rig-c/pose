@@ -18,7 +18,33 @@ the median of the measured native baseline file weights, visibly reported as
 unmeasured with its scheduling policy and weight. This is a scheduling policy,
 not a measured duration. No mutable Actions timing cache participates in assignment.
 
-## Current placement: #500
+## Current placement: #520
+
+The 40 tail blocks from #500 now live in ten topic files. The table uses
+the same one-based tail numbering, six JUnit runs and normalization below.
+Each weight is the largest per-run sum of descendant testcase seconds for
+the listed blocks, multiplied by 1000 and divided by 1.6158283022695707.
+These are scheduling estimates. Each file imports shared fixtures directly
+and retains the same cleanup hook. The wave pin moved to the stance suite
+and the generated switch import moved to placement with its original hash.
+
+| File under `test/` | Tail blocks | Tests | Max seconds |
+| --- | --- | ---: | ---: |
+| `retarget-placement.test.ts` | 1–3 | 26 | 36.001729 |
+| `retarget-leg-scale.test.ts` | 4, 6–9 | 11 | 16.831497 |
+| `retarget-yaw.test.ts` | 5, 10, 12, 17, 21 | 11 | 22.740828 |
+| `retarget-camera.test.ts` | 11, 13–16 | 7 | 15.403161 |
+| `retarget-arm-ik.test.ts` | 19, 20, 23 | 8 | 16.236625 |
+| `retarget-nod-and-dials.test.ts` | 22, 33, 40 | 11 | 28.868324 |
+| `retarget-gesture-bridges.test.ts` | 24–26 | 3 | 12.699331 |
+| `retarget-stance.test.ts` | 27–31 | 12 | 30.078633 |
+| `retarget-switches-and-seams.test.ts` | 18, 32, 34–35, 38 | 15 | 27.243669 |
+| `retarget-planted-feet.test.ts` | 36–37, 39 | 12 | 50.611193 |
+
+The historical migration paths, inspector, identity mapping and source
+hashes below remain tied to their original inputs.
+
+## Previous placement: #500
 
 The six existing CI runs used before editing are `43708544155`, `43707768341`,
 `43707473445`, `42081521097`, `42080464031` and `42077138845`. No new full suite
@@ -126,7 +152,7 @@ file remains required, including the imported shoulder file.
 Production controls exercise positive merging and unknown new files, and plant
 omitted/duplicate/unknown assignment, failed and missing results, observed-file
 omission/duplication/unknown/order, and cancelled prerequisites. The two-new-file
-planner control uses actual source inputs and confirms the two original retarget
-paths remain on separate shards. Empty shards never invoke Bun without paths.
+planner control uses actual source inputs and confirms the two largest retarget
+files (`retarget.test.ts` and `retarget-2.test.ts`) remain on separate shards. Empty shards never invoke Bun without paths.
 The merged artifact retains the before/after table and current test count;
 synthetic control artifacts are labelled and are not after measurements.

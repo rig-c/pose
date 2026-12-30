@@ -323,7 +323,7 @@ def controls(scratch):
     future_plan = load(future_plan_path)
     if not set(additions).issubset(future_plan['unmeasured']):
         refuse('CONTROL_FAILED', 'new paths must be discovered as unmeasured')
-    holders = [s['id'] for f in ['test/retarget.test.ts', 'test/retarget-later.test.ts']
+    holders = [s['id'] for f in ['test/retarget.test.ts', 'test/retarget-2.test.ts']
                for s in future_plan['shards'] if f in s['files']]
     if len(holders) != 2 or len(set(holders)) != 2:
         refuse('CONTROL_FAILED', f'two new files co-located the retarget files: shards {holders}')
