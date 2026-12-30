@@ -84,11 +84,20 @@
  * peak still raised the sets' ART-RANGE runs from 24 to 31 (#31, round 2).
  */
 import type { Side } from './legs.ts';
-import type { AlternateSet, JointMap, Phase, Rest, RigSlots, SetBind } from './map.ts';
+import type { AlternateSet, JointMap, Phase, Rest, RigSlots } from './map.ts';
 import { descends, PHASE_SIDE } from './map.ts';
 import type { MotionKey, MotionTrack } from './retarget.ts';
 import { pictureAngle, wrap } from './retarget.ts';
 import type { MeshFolds } from './rigc.ts';
+import { boundMasks, median, runsOf } from './switch-report.ts';
+
+export { isRaised, raisedLine, RAISED_WITHIN, RAISED_WRIST_EYES, reachLimit, reachLine, twoBone } from './switch-ik.ts';
+export type { ByHip, Placement, Raised, ReachShort } from './switch-ik.ts';
+export {
+  artRangeLine, bindFrames, bindProblems, boundMasks, median, phaseLines, runsOf, SWITCH_MIN_LISTED,
+  switchBindLines, switchBinds, switchLine, switchMinLines, switchTurnLines,
+} from './switch-report.ts';
+export type { SwitchBind } from './switch-report.ts';
 
 export const SWITCH_LEAVE_HYSTERESIS = 15;
 export const SHORT_SWITCH_WEIGHT = 0.5;
@@ -305,12 +314,6 @@ export function setDistances(map: JointMap, targets: ReadonlyMap<string, readonl
   return out;
 }
 
-export function median(xs: readonly number[]): number {
-  const s = [...xs].sort((a, b) => a - b);
-  const m = s.length >> 1;
-  return s.length % 2 === 1 ? s[m]! : (s[m - 1]! + s[m]!) / 2;
-}
-
 /** rig-c/pose#355: degrees within which a set's key and drawn angle, or its art turn, read as on the tolerance (pixel keys against drawn numbers). */
 const TURN_EPS = 1e-6;
 
@@ -426,82 +429,6 @@ function competing(sets: readonly AlternateSet[]): AlternateSet[][] {
     groups.get(g)!.push(a);
   });
   return [...groups.values()];
-}
-
-/**
- * rig-c/pose#360: the frames a `bind` binds in an n-frame sequence, as inclusive [first, last] runs, increasing and
- * disjoint (overlapping or touching ranges merged). Explicit ranges are taken as they are, clipped to the sequence
- * (`bindProblems` refuses one that leaves it). A cycle-relative range [a, b] of an N-frame cycle binds a + kN … b + kN for
- * every whole k (negative too) whose repetition meets the sequence, clipped to it: a range with b ≥ N runs into the next
- * cycle, so its tail binds frames 0 … b − N at the start (the previous cycle's), and the last repetition is cut at the
- * sequence's last frame.
- */
-export function bindFrames(bind: SetBind, n: number): Array<[number, number]> {
-  const flag = Array.from({ length: n }, () => false);
-  const mark = (f: number, l: number) => {
-    for (let i = Math.max(0, f); i <= Math.min(n - 1, l); i++) flag[i] = true;
-  };
-  if (bind.cycle === null) for (const [f, l] of bind.at) mark(f, l);
-  else {
-    const c = bind.cycle;
-    for (const [f, l] of bind.at) for (let k = -Math.ceil(l / c); f + k * c <= n - 1; k++) mark(f + k * c, l + k * c);
-  }
-  return runsOf(flag, 0);
-}
-
-/** rig-c/pose#360: per bound set, on each frame of an n-frame sequence, whether it is bound there. */
-export function boundMasks(sets: readonly AlternateSet[], n: number): Map<string, boolean[]> {
-  const out = new Map<string, boolean[]>();
-  for (const a of sets) {
-    if (a.bind === undefined) continue;
-    const flag = Array.from({ length: n }, () => false);
-    for (const [f, l] of bindFrames(a.bind, n)) for (let i = f; i <= l; i++) flag[i] = true;
-    out.set(a.name, flag);
-  }
-  return out;
-}
-
-const runsText = (rs: ReadonlyArray<[number, number]>): string => rs.map(([f, l]) => (f === l ? `${f}` : `${f}–${l}`)).join(', ');
-const bindText = (b: SetBind): string => (b.cycle === null ? JSON.stringify(b.at) : `{ "cycle": ${b.cycle}, "at": ${JSON.stringify(b.at)} }`);
-
-/**
- * rig-c/pose#360: what the retarget refuses about the map's bound sets against an n-frame sequence, one text each.
- * `frames`: an explicit range that leaves the sequence (its last frame is n − 1), or a cycle-relative bind that binds no
- * frame of it. `overlap`: two bound sets bound on a common frame that draw a common bone (a bone of a chain, or an
- * offset bone) or switch a common slot: one drawing shows per bone and slot on a frame, and nothing would decide between
- * two bound ones. Bound sets join no selection group, so two that share neither never meet.
- */
-export function bindProblems(map: JointMap, n: number): { frames: string[]; overlap: string[] } {
-  const frames: string[] = [];
-  const overlap: string[] = [];
-  const bound = map.alternates.filter((a) => a.bind !== undefined);
-  for (const a of bound) {
-    const b = a.bind!;
-    if (b.cycle === null) {
-      const out = b.at.filter(([, l]) => l > n - 1);
-      if (out.length > 0) frames.push(`set "${a.name}" "bind" range(s) ${out.map((w) => JSON.stringify(w)).join(', ')} end(s) past the sequence's last frame ${n - 1} (${n} frames); an explicit bound range lies inside the sequence — a cycle-relative bind { "cycle", "at" } is clipped at its end instead`);
-    } else if (bindFrames(b, n).length === 0) frames.push(`set "${a.name}" "bind" ${bindText(b)} binds no frame of the ${n}-frame sequence (its last frame is ${n - 1})`);
-  }
-  const masks = boundMasks(bound, n);
-  const bonesOf = (a: AlternateSet) => [...a.chains.flatMap((cn) => map.chains.find((c) => c.name === cn)?.bones ?? []), ...Object.keys(a.offsets)];
-  const slotsOf = (a: AlternateSet) => [...Object.keys(a.slots), ...a.hides];
-  for (let x = 0; x < bound.length; x++) {
-    for (let y = x + 1; y < bound.length; y++) {
-      const a = bound[x]!;
-      const b = bound[y]!;
-      const ma = masks.get(a.name)!;
-      const mb = masks.get(b.name)!;
-      const both = runsOf(ma.map((v, i) => v && mb[i]!), 0);
-      if (both.length === 0) continue;
-      const bone = bonesOf(a).find((v) => bonesOf(b).includes(v));
-      const slot = slotsOf(a).find((v) => slotsOf(b).includes(v));
-      const why = bone !== undefined ? `both draw bone "${bone}"` : slot !== undefined ? `both switch slot "${slot}"` : null;
-      if (why === null) continue;
-      const count = both.reduce((t, [f, l]) => t + l - f + 1, 0);
-      overlap.push(`sets "${a.name}" and "${b.name}" are both bound on ${count} frame(s), ${runsText(both)}, and ${why}; one drawing shows per bone and slot on a frame, and nothing decides between two bound sets — bind them on different frames`);
-    }
-  }
-  return { frames, overlap };
 }
 
 /**
@@ -1409,21 +1336,6 @@ export function coveredChains(switches: readonly Switch[], n: number, chainHolds
   return out;
 }
 
-/** Runs of flagged frames, merged across a gap of `gap` frames or fewer. */
-export function runsOf(flag: readonly boolean[], gap: number): Array<[number, number]> {
-  const out: Array<[number, number]> = [];
-  for (let i = 0; i < flag.length; i++) {
-    if (!flag[i]) continue;
-    let j = i;
-    while (j + 1 < flag.length && flag[j + 1]) j++;
-    const last = out[out.length - 1];
-    if (last !== undefined && i - last[1] - 1 <= gap) last[1] = j;
-    else out.push([i, j]);
-    i = j;
-  }
-  return out;
-}
-
 /**
  * Degrees past a range that do not count: the writer rounds a rotate key to
  * 0.001°, and the rest angles come from rig-c's float32 model (≈ 1e-5° here),
@@ -1522,139 +1434,6 @@ export function chainsMoving(bones: readonly string[], rest: Rest, map: JointMap
     .filter((x) => ![...found].some((y) => y !== x && chainOf(x).bones.some((b) => descends(rest, chainOf(y).bones[0]!, b))));
 }
 
-const deg = (v: number) => `${v.toFixed(1)}°`;
-const sg = (v: number) => `${v >= 0 ? '+' : '−'}${Math.abs(v).toFixed(1)}°`;
-const spanOf = (frames: [number, number], times: readonly number[]): string =>
-  frames[0] === frames[1] ? `frame ${frames[0]} (t=${times[frames[0]]!.toFixed(3)}s)` : `frames ${frames[0]}–${frames[1]} (t=${times[frames[0]]!.toFixed(3)}–${times[frames[1]]!.toFixed(3)}s)`;
-
-export function switchLine(s: Switch, times: readonly number[]): string {
-  const span = s.frames[0] === s.frames[1] ? `frame ${s.frames[0]}` : `frames ${s.frames[0]}–${s.frames[1]}`;
-  const shows = Object.entries(s.slots).map(([slot, att]) => `"${slot}" = "${att}"`);
-  const parts = [
-    `set "${s.set}" — ${shows.length === 0 ? 'shows no slot' : `shows ${shows.join(', ')}`}${s.hides.length > 0 ? `, hides ${s.hides.map((h) => `"${h}"`).join(', ')}` : ''}`,
-    `chains ${s.chains.join(', ')}`,
-    // rig-c/pose#360: a bound span is not shown by its key, so its distance says nothing.
-    `${span} (t=${times[s.frames[0]]!.toFixed(3)}s until ${s.to.toFixed(3)}s) — ${s.bound === true ? 'bound (its key not used)' : `distance max ${deg(s.distance.max)}, median ${deg(s.distance.median)}`}`,
-  ];
-  const offs = Object.entries(s.offsets);
-  if (offs.length > 0) parts.push(`offsets ${offs.map(([b, o]) => `"${b}" (${o[0]}, ${o[1]})`).join(', ')}`);
-  const art = Object.entries(s.artTurn);
-  if (art.length > 0) parts.push(`art turn ${art.map(([b, a]) => `"${b}" max ${deg(a.max)}, median ${deg(a.median)}`).join('; ')}`);
-  const held = Object.entries(s.endOnHeld ?? {});
-  if (held.length > 0) parts.push(`end-on, held at drawn: ${held.map(([b, rs]) => `"${b}" ${rs.map(([x, y]) => (x === y ? `frame ${x}` : `frames ${x}–${y}`)).join(', ')}`).join('; ')}`);
-  const moves = (['on', 'off'] as const).filter((k) => s.moved[k] !== null).map((k) => `${k} ${moveText(s.moved[k]!)}`);
-  if (moves.length > 0) parts.push(`moved ${moves.join(', ')}`);
-  return parts.join('; ');
-}
-
-/**
- * rig-c/pose#286: one `PHASE` line per set with a `phase` — the support side it shows on, every span it showed, and the
- * hand-over each span was switched on and off at (the side before → the side after; "none" where no foot supports).
- */
-export function phaseLines(map: JointMap, switches: readonly Switch[]): string[] {
-  const out: string[] = [];
-  const sideText = (x: Side | null) => x ?? 'none';
-  for (const set of map.alternates) {
-    if (set.phase === undefined) continue;
-    const side = PHASE_SIDE[set.phase];
-    const foot = (x: Side) => (x === 'l' ? 'left' : 'right');
-    const head = `set "${set.name}" "${set.phase}" — the ${foot(side === 'l' ? 'r' : 'l')} foot is stepping; shown while the ${foot(side)} foot supports (feet.supports)`;
-    const own = switches.filter((s) => s.set === set.name && s.phase !== undefined);
-    if (own.length === 0) {
-      out.push(`${head}: on no frame — no ${side} support span`);
-      continue;
-    }
-    const count = own.reduce((t, s) => t + s.frames[1] - s.frames[0] + 1, 0);
-    const spansText = own.map((s) => {
-      const ph = s.phase!;
-      const on = ph.on === null ? 'on the first frame' : `on frame ${ph.on.frame} ${sideText(ph.on.from)} → ${side}`;
-      const off = ph.off === null ? 'off at the end' : `off frame ${ph.off.frame} ${side} → ${sideText(ph.off.to)}`;
-      return `${s.frames[0]}–${s.frames[1]} (${on}, ${off})`;
-    });
-    out.push(`${head}: ${own.length} span(s), ${count} frame(s): ${spansText.join(', ')}`);
-  }
-  return out;
-}
-
-/** rig-c/pose#360: the report's `switchBinds` row — a bound set and its bound frames, as inclusive [first, last] runs. */
-export interface SwitchBind {
-  set: string;
-  frames: Array<[number, number]>;
-}
-
-/** rig-c/pose#360: one row per set with a `bind`, in the map's order: its bound frames in an n-frame sequence. */
-export function switchBinds(map: JointMap, n: number): SwitchBind[] {
-  return map.alternates.filter((a) => a.bind !== undefined).map((a) => ({ set: a.name, frames: bindFrames(a.bind!, n) }));
-}
-
-/**
- * rig-c/pose#360: one `SWITCH-BIND` line per bound set — the frames it is bound on (and the bind they came from), and on
- * how many of them it shows, which is all of them unless something this line exists to catch went wrong.
- */
-export function switchBindLines(map: JointMap, binds: readonly SwitchBind[], switches: readonly Switch[]): string[] {
-  return binds.map((b) => {
-    const set = map.alternates.find((a) => a.name === b.set)!;
-    const count = b.frames.reduce((t, [f, l]) => t + l - f + 1, 0);
-    const bound = new Set<number>();
-    for (const [f, l] of b.frames) for (let i = f; i <= l; i++) bound.add(i);
-    let shown = 0;
-    for (const sw of switches) if (sw.set === b.set) for (let i = sw.frames[0]; i <= sw.frames[1]; i++) if (bound.has(i)) shown++;
-    return `set "${b.set}": bound on ${count} frame(s) in ${b.frames.length} run(s), ${runsText(b.frames)} (from "bind" ${bindText(set.bind!)}); shown on ${shown}/${count} — no key distance, art-turn gate, --switch-min, bridging or hysteresis, and nowhere else`;
-  });
-}
-
-/** How many runs a `SWITCH-MIN` line lists before it points at the report for the rest. */
-export const SWITCH_MIN_LISTED = 4;
-
-/**
- * rig-c/pose#279: one `SWITCH-MIN` line per set the minimum span held back — the runs it dropped (frames, count,
- * seconds), and the set's nearest runs (how many, and the longest) — so a set that matched but was held back reads
- * apart from one that never matched. A set with nothing suppressed prints no line.
- */
-export function switchMinLines(runs: readonly SetRuns[], switchMin: number): string[] {
-  const runText = (r: FrameRun) => `${r.count === 1 ? `frame ${r.frames[0]}` : `frames ${r.frames[0]}–${r.frames[1]}`} (${r.count} frame${r.count === 1 ? '' : 's'}, ${r.seconds.toFixed(3)}s)`;
-  const out: string[] = [];
-  for (const s of runs) {
-    if (s.suppressed.length === 0) continue;
-    const listed = s.suppressed.slice(0, SWITCH_MIN_LISTED).map(runText).join(', ');
-    const more = s.suppressed.length > SWITCH_MIN_LISTED ? `, and ${s.suppressed.length - SWITCH_MIN_LISTED} more (the report's switchRuns lists every one)` : '';
-    const longest = s.nearest.reduce((m, r) => (r.count > m.count ? r : m), s.nearest[0]!);
-    out.push(`set "${s.set}": ${s.suppressed.length} run(s) shorter than --switch-min ${switchMin}s not shown: ${listed}${more}; nearest on ${s.nearest.length} run(s), the longest ${runText(longest)}`);
-  }
-  return out;
-}
-
-/**
- * rig-c/pose#355: one `SWITCH-TURN` line per angle set that did not show on some frames for its art turn — the runs (as
- * `SWITCH-MIN` lists them), and what showed there instead. A set whose art never turned past the tolerance prints no line.
- */
-export function switchTurnLines(runs: readonly SetRuns[], tolerance: number): string[] {
-  const runText = (r: FrameRun) => `${r.count === 1 ? `frame ${r.frames[0]}` : `frames ${r.frames[0]}–${r.frames[1]}`} (${r.count} frame${r.count === 1 ? '' : 's'}, ${r.seconds.toFixed(3)}s)`;
-  const out: string[] = [];
-  for (const s of runs) {
-    if (s.turned.length === 0) continue;
-    const count = s.turned.reduce((t, r) => t + r.count, 0);
-    const listed = s.turned.slice(0, SWITCH_MIN_LISTED).map(runText).join(', ');
-    const more = s.turned.length > SWITCH_MIN_LISTED ? `, and ${s.turned.length - SWITCH_MIN_LISTED} more (the report's switchRuns lists every one)` : '';
-    out.push(`set "${s.set}": not shown on ${count} frame(s) in ${s.turned.length} run(s) where a bone it draws turned more than --switch-tolerance ${tolerance}° from its drawn angle (end-on segments held at it): ${listed}${more}; the nearest other set within the tolerance, or the base art, shows there`);
-  }
-  return out;
-}
-
-const spd = (v: number) => `${v.toFixed(1)}°/frame`;
-const win = (w: [number, number]) => (w[0] === w[1] ? `window frame ${w[0]}` : `window frames ${w[0]}–${w[1]}`);
-function moveText(m: Move): string {
-  if (m.frames === 0) return `frame ${m.frame[0]} stays (${spd(m.speed.old)}; ${win(m.window)})`;
-  return `frame ${m.frame[0]} → ${m.frame[1]} (${m.frames > 0 ? '+' : '−'}${Math.abs(m.frames)} frame${Math.abs(m.frames) === 1 ? '' : 's'}, ${m.seconds > 0 ? '+' : '−'}${Math.abs(m.seconds).toFixed(3)}s; ${spd(m.speed.old)} → ${spd(m.speed.new)}; ${win(m.window)})`;
-}
-
-export function artRangeLine(e: ArtRange, times: readonly number[]): string {
-  if (e.shortfall !== undefined) {
-    return `set "${e.set}" chain "${e.chain}" bone "${e.bone}" held at its turn (range [${e.limits[0]}, ${e.limits[1]}]) ${spanOf(e.frames, times)}: ${e.seconds.toFixed(3)}s the re-aimed forearm leaves the wrist up to ${e.shortfall.toFixed(2)} ${e.anchor === 'hip' ? 'hip widths' : 'eye distances'} short of its placed point (the upper arm asked ${sg(e.turn)} from drawn, ${deg(e.maxOverflow)} past) — demand for another drawing of the set`;
-  }
-  return `set "${e.set}" chain "${e.chain}" bone "${e.bone}" turned ${sg(e.turn)} from drawn (range [${e.limits[0]}, ${e.limits[1]}]) ${spanOf(e.frames, times)}: ${e.seconds.toFixed(3)}s, up to ${deg(e.maxOverflow)} past it; ${e.clamped ? 'held at the limit' : 'the bone follows the pose'} — demand for another drawing of the set`;
-}
-
 /**
  * The art-range clamp eases in and out at a span's edges over at least
  * `ART_EASE_FRAMES` frames, or enough frames to keep the clamp's step at the
@@ -1720,193 +1499,4 @@ export function clampArt(switches: readonly Switch[], map: JointMap, targets: Ma
       if (boneChain.get(bone) === h.chain) clampSpan(set, bone, h.frames);
     }
   }
-}
-
-/**
- * A set's arm is raised (rig-c/pose#62) when its `drawn` world angle on the
- * chain's first bone (the upper arm) is within this many degrees of straight up.
- */
-export const RAISED_WITHIN = 30;
-
-/**
- * --raised-by-head (#179): a chain is placed by the head when its key skeleton's
- * wrist lies within this many eye distances of the head centre.
- */
-export const RAISED_WRIST_EYES = 2;
-
-/** Whether a drawn world angle, Spine degrees, is within `RAISED_WITHIN` of straight up (90°). */
-export const isRaised = (drawn: number): boolean => Math.abs(wrap(drawn - 90)) <= RAISED_WITHIN;
-
-type P2 = [number, number];
-
-/**
- * A two-bone solve in the world (y up): the directions, degrees, of the vector
- * from the shoulder to the elbow (`upper`) and from the elbow to the wrist
- * (`fore`) that put the wrist on `target`, for bones of lengths `l0` and `l1`.
- * `side` is the elbow's bend: +1 when the forearm turns counter-clockwise from
- * the upper arm, −1 clockwise. Out of reach (farther than l0 + l1, nearer than
- * |l0 − l1|, beyond a relative 1e-6) both point straight at the target and
- * `reached` is false; on the shoulder, where there is no direction, `upper` is
- * null. `reachLimit` puts a target inside first, so the raised solve always reaches.
- */
-export function twoBone(shoulder: P2, target: P2, l0: number, l1: number, side: 1 | -1): { upper: number; fore: number; reached: boolean } | { upper: null; reached: false } {
-  const dx = target[0] - shoulder[0];
-  const dy = target[1] - shoulder[1];
-  const d = Math.hypot(dx, dy);
-  if (d < 1e-9) return { upper: null, reached: false };
-  const theta = Math.atan2(dy, dx) * (180 / Math.PI);
-  const eps = 1e-6 * Math.max(1, l0 + l1);
-  if (d > l0 + l1 + eps || d < Math.abs(l0 - l1) - eps) return { upper: theta, fore: theta, reached: false };
-  const cos = Math.min(1, Math.max(-1, (l0 * l0 + d * d - l1 * l1) / (2 * l0 * d)));
-  const upper = theta - side * Math.acos(cos) * (180 / Math.PI);
-  const r = upper * (Math.PI / 180);
-  const ex = shoulder[0] + l0 * Math.cos(r);
-  const ey = shoulder[1] + l0 * Math.sin(r);
-  return { upper: wrap(upper), fore: Math.atan2(target[1] - ey, target[0] - ex) * (180 / Math.PI), reached: true };
-}
-
-/** Where a raised wrist is placed: the target itself, or the reach limit (rig-c/pose#62, HQ's ruling). */
-export interface Placement {
-  point: P2;
-  /** `in`: the target is within reach. `far` / `near`: past l0 + l1, or nearer than |l0 − l1|, and placed on the ray from the head centre. `missed`: that ray never enters the reach; placed at the reach's point nearest the target. */
-  how: 'in' | 'far' | 'near' | 'missed';
-}
-
-/**
- * The raised wrist's placement. The arm reaches the annulus about the shoulder
- * between |l0 − l1| and l0 + l1. A target inside it is kept. Otherwise the wrist
- * goes on the ray from the head centre through the target, at the point of
- * that ray inside the annulus nearest the target — the reach limit along the
- * head-relative direction. The ray can cross the annulus twice (out and back
- * through the inner disc, or through the whole ring): of the reachable stretches
- * the one nearest the target wins, a tie going to the point nearer the head. A
- * ray that never enters it (`missed`) gives the annulus point nearest the
- * target, on the line from the shoulder through it (toward the head centre when
- * the target is on the shoulder).
- */
-export function reachLimit(centre: P2, target: P2, shoulder: P2, l0: number, l1: number): Placement {
-  const rMin = Math.abs(l0 - l1);
-  const rMax = l0 + l1;
-  const eps = 1e-9 * Math.max(1, rMax);
-  const dT = Math.hypot(target[0] - shoulder[0], target[1] - shoulder[1]);
-  if (dT >= rMin - eps && dT <= rMax + eps) return { point: target, how: 'in' };
-  const how = dT > rMax ? 'far' : 'near';
-  const vx = target[0] - centre[0];
-  const vy = target[1] - centre[1];
-  const L = Math.hypot(vx, vy);
-  if (L > 1e-9) {
-    const u: P2 = [vx / L, vy / L];
-    // |C + s·u − S|² = s² + 2·s·b + c
-    const b = u[0] * (centre[0] - shoulder[0]) + u[1] * (centre[1] - shoulder[1]);
-    const c = (centre[0] - shoulder[0]) ** 2 + (centre[1] - shoulder[1]) ** 2;
-    const roots = (r: number): [number, number] | null => {
-      const disc = b * b - c + r * r;
-      return disc < 0 ? null : [-b - Math.sqrt(disc), -b + Math.sqrt(disc)];
-    };
-    const outer = roots(rMax);
-    const stretches: Array<[number, number]> = [];
-    if (outer !== null) {
-      const lo = Math.max(0, outer[0]);
-      const hi = outer[1];
-      const inner = rMin > 0 ? roots(rMin) : null;
-      if (hi >= lo) {
-        if (inner === null || inner[1] <= lo || inner[0] >= hi) stretches.push([lo, hi]);
-        else {
-          if (inner[0] > lo) stretches.push([lo, inner[0]]);
-          if (inner[1] < hi) stretches.push([inner[1], hi]);
-        }
-      }
-    }
-    let best: number | null = null;
-    for (const [lo, hi] of stretches) {
-      const s = Math.min(Math.max(L, lo), hi);
-      if (best === null || Math.abs(s - L) < Math.abs(best - L) - 1e-9 || (Math.abs(Math.abs(s - L) - Math.abs(best - L)) <= 1e-9 && s < best)) best = s;
-    }
-    if (best !== null) return { point: [centre[0] + best * u[0], centre[1] + best * u[1]], how };
-  }
-  const from: P2 = dT > 1e-9 ? target : centre;
-  const k = Math.hypot(from[0] - shoulder[0], from[1] - shoulder[1]) || 1;
-  const r = Math.min(Math.max(dT, rMin), rMax);
-  return { point: [shoulder[0] + (r * (from[0] - shoulder[0])) / k, shoulder[1] + (r * (from[1] - shoulder[1])) / k], how: 'missed' };
-}
-
-/** A run of frames whose target was out of reach, one way. */
-export interface ReachShort {
-  frames: [number, number];
-  how: 'far' | 'near' | 'missed';
-  /** |target − placed| in the rig's eye distances: the most, and the median, over the run. */
-  shortfall: { max: number; median: number };
-}
-
-/** One span of a raised set on one chain: its wrist placed against the head (rig-c/pose#62). */
-export interface Raised {
-  set: string;
-  chain: string;
-  frames: [number, number];
-  seconds: number;
-  /** The unit: the eye distance's median over the span, the rig's in world units, the reference's in picture px. */
-  eyes: { rig: number; reference: number };
-  /**
-   * Per frame of the span, the wrist's offset from the head centre in eye
-   * distances (x right, y up): the reference's; where the wrist was placed (the
-   * target, or the reach limit); the rig's on the pose's angles; the rig's as
-   * keyed.
-   */
-  reference: P2[];
-  placed: P2[];
-  before: P2[];
-  after: P2[];
-  /** The largest |rig − reference| over the span, x and y, before and after; and the largest |after − placed|, eye distances. */
-  worst: { before: P2; after: P2; placed: number };
-  /** The runs of frames out of the arm's reach (the REACH line). */
-  short: ReachShort[];
-  /** The frames whose upper arm the set's `turn` held: the forearm re-aimed at the placed wrist. */
-  upperHeld: number[];
-  /** For a head-anchored chain (`anchor`, rig-c/pose#191): each frame where the set's `turn` clamp saturated and left a non-zero wrist residual, in rig world units. */
-  saturated?: Array<{ frame: number; residual: number }>;
-  /** The arm's reach (from |l0 − l1| to l0 + l1, world units from the shoulder) and the farthest target from the shoulder over the span. */
-  reach: { min: number; max: number; farthest: number };
-}
-
-/**
- * One span of a `place: "by-hip"` set on one of its placed chains: its wrist
- * placed against the hip (rig-c/pose#93), as `Raised` against the head, in hip
- * widths. `reference`, `placed`, `before` and `after` are the wrist's offset
- * from the mid-hip, x right and y up; `short` is in hip widths.
- */
-export interface ByHip extends Omit<Raised, 'eyes'> {
-  /** The unit: the hip width's median over the span, the rig's in world units, the reference's in picture px. */
-  hips: { rig: number; reference: number };
-}
-
-const xy = (v: P2) => `(${v[0].toFixed(2)}, ${v[1].toFixed(2)})`;
-const framesText = (fs: readonly number[]): string => {
-  const flag: boolean[] = [];
-  for (const f of fs) flag[f] = true;
-  return runsOf(Array.from({ length: flag.length }, (_, i) => flag[i] === true), 0).map(([a, b]) => (a === b ? `${a}` : `${a}–${b}`)).join(', ');
-};
-
-/** The words a placement's lines use: what the wrist is placed against, its centre, and the unit. */
-const ANCHOR = {
-  head: { against: 'the head', centre: 'head centre', unit: 'eye distances', unitOne: 'eye distance', relative: 'head-relative' },
-  hip: { against: 'the hip', centre: 'mid-hip', unit: 'hip widths', unitOne: 'hip width', relative: 'hip-relative' },
-} as const;
-const anchorOf = (e: Raised | ByHip) => ('hips' in e ? ANCHOR.hip : ANCHOR.head);
-
-export function raisedLine(e: Raised | ByHip, times: readonly number[]): string {
-  const w = anchorOf(e);
-  const units = 'hips' in e ? e.hips : e.eyes;
-  const med = (vs: readonly P2[]): P2 => [median(vs.map((v) => v[0])), median(vs.map((v) => v[1]))];
-  const satText = e.saturated !== undefined && e.saturated.length > 0 ? `; residual ${e.saturated.map((s) => `f${s.frame} ${s.residual.toFixed(2)}u`).join(', ')}` : '';
-  const held = e.upperHeld.length === 0 ? 'the upper arm within its turn on every frame' : `the upper arm held by the set's turn on ${e.upperHeld.length} frame(s) (${framesText(e.upperHeld)}${satText}), the forearm re-aimed`;
-  const out = e.short.length === 0 ? 'every target in reach' : `out of reach on ${e.short.reduce((k, s) => k + s.frames[1] - s.frames[0] + 1, 0)} frame(s) (REACH)`;
-  return `set "${e.set}" chain "${e.chain}" ${spanOf(e.frames, times)}: the wrist placed against ${w.against}; ${w.unitOne} (median) rig ${units.rig.toFixed(2)} units, reference ${units.reference.toFixed(2)} px; wrist − ${w.centre} in ${w.unit} (x right, y up), median reference ${xy(med(e.reference))}, placed ${xy(med(e.placed))}, before ${xy(med(e.before))}, after ${xy(med(e.after))}; worst |rig − reference| before ${xy(e.worst.before)}, after ${xy(e.worst.after)}; worst |after − placed| ${e.worst.placed.toFixed(2)}; ${held}; ${out}`;
-}
-
-/** The REACH line: a placed span (raised, or by the hip) whose target was out of the arm's reach on some frames — the proportions, not the art's range, were the limit. */
-export function reachLine(e: Raised | ByHip, times: readonly number[]): string {
-  const w = anchorOf(e);
-  const why = { far: `farther than l0 + l1 = ${e.reach.max.toFixed(1)}`, near: `nearer than |l0 − l1| = ${e.reach.min.toFixed(1)}`, missed: `and the ray from the ${w.centre} never enters the reach; placed at the reach's point nearest it` } as const;
-  const runs = e.short.map((s) => `${spanOf(s.frames, times)} ${s.how === 'missed' ? 'out of reach' : why[s.how]}${s.how === 'missed' ? `, ${why.missed}` : ''}: up to ${s.shortfall.max.toFixed(2)} ${w.unit} short (median ${s.shortfall.median.toFixed(2)})`);
-  return `set "${e.set}" chain "${e.chain}": the target out of the arm's reach from the shoulder — ${runs.join('; ')}; the wrist placed at the reach limit along the ${w.relative} direction (the farthest target ${e.reach.farthest.toFixed(1)} units from the shoulder). Not ART-RANGE: the rig's proportions, not the art's range, were the limit`;
 }
