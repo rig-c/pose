@@ -3,6 +3,7 @@ import {
   describe,
   expect,
   test,
+  createHash,
   cpSync,
   mkdirSync,
   mkdtempSync,
@@ -10,164 +11,228 @@ import {
   rmSync,
   writeFileSync,
   join,
-  poseRawAnimation,
   ROOT,
+  CLI,
   MUTANTS,
+  RAD,
   SLOW,
   type Pt,
   made,
-  baseChains,
-  baseMap,
+  tempDir,
   type Motion,
   BASE,
+  dir,
+  add,
   poseDoc,
+  cli,
   setup,
   retarget,
   linesOf,
-  loadBuild,
-  byName,
 } from './retarget-fixture.ts';
 
 afterEach(() => {
   for (const d of made.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
-describe('#225: per-leg setup-weighted straight length and clamped asked values in report', () => {
+describe('#237: --stance and --leg-scale name their unit, and LEG-SCALE and STANCE say what the clamp did to the free ankle', () => {
+  const THIGH = -95;
+  const SHIN = -97;
   const N = 24;
   const DT = 1 / 24;
-
-  function makeAsymmetricLegCase() {
-    const motion: Motion = {
-      ...BASE,
-      n: N,
-      dt: DT,
-      trunk: () => 90,
-      rt: () => -90,
-      rs: () => -90,
-      lt: () => -90,
-      ls: () => -90,
-      hip: () => [0, 0],
-    };
-    const pose = poseDoc(motion, (i, j) => {
-      const rHip = j.r_hip!.at as Pt;
-      const lHip = j.l_hip!.at as Pt;
-      if (i < 6) {
-        // Left leg starts lower (150 px vs right 146 px) so left leg supports continuously from frame 0.
-        j.l_knee = { state: 'observed', at: [lHip[0], lHip[1] + 80], score: 0.9 };
-        j.l_ankle = { state: 'observed', at: [lHip[0], lHip[1] + 150], score: 0.9 };
-        j.r_knee = { state: 'observed', at: [rHip[0], rHip[1] + 78], score: 0.9 };
-        j.r_ankle = { state: 'observed', at: [rHip[0], rHip[1] + 146], score: 0.9 };
-      } else if (i < 18) {
-        // Both legs straight at 80 + 70 = 150 px for 12/24 frames -> P95 straight is 80 / 70 px on both sides.
-        j.r_knee = { state: 'observed', at: [rHip[0], rHip[1] + 80], score: 0.9 };
-        j.r_ankle = { state: 'observed', at: [rHip[0], rHip[1] + 150], score: 0.9 };
-        j.l_knee = { state: 'observed', at: [lHip[0], lHip[1] + 80], score: 0.9 };
-        j.l_ankle = { state: 'observed', at: [lHip[0], lHip[1] + 150], score: 0.9 };
-      } else {
-        // On frames 18..23, left leg supports at 76.0 + 67.2 = 143.2 px while right leg lifts by 9.4 px (133.8 px: thigh 78.8 px, shin 55.0 px).
-        j.l_knee = { state: 'observed', at: [lHip[0], lHip[1] + 76.0], score: 0.9 };
-        j.l_ankle = { state: 'observed', at: [lHip[0], lHip[1] + 143.2], score: 0.9 };
-        j.r_knee = { state: 'observed', at: [rHip[0], rHip[1] + 78.8], score: 0.9 };
-        j.r_ankle = { state: 'observed', at: [rHip[0], rHip[1] + 133.8], score: 0.9 };
-      }
-    });
-    // Setup rig has asymmetric legs: left leg 81.2 + 70.5 = 151.7 u (+2.29% longer than right leg 78.8 + 69.5 = 148.3 u).
-    return setup({
-      rig: {
-        bones: (bs) =>
-          bs.map((b) => {
-            if (b.name === 'leg_r0') return { ...b, rotation: -90, length: 78.8 };
-            if (b.name === 'leg_r1') return { ...b, x: 78.8, rotation: 0, length: 69.5 };
-            if (b.name === 'leg_l0') return { ...b, rotation: -90, length: 81.2 };
-            if (b.name === 'leg_l1') return { ...b, x: 81.2, rotation: 0, length: 70.5 };
-            return b;
-          }),
-      },
-      map: {
-        ...baseMap(),
-        chains: baseChains().map((ch) => (ch.name === 'leg_r' ? { ...ch, bend: 'free' } : ch)),
-      },
-      pose,
+  /** The left leg's picture length, of straight: 1, folding to 0.69 on frame 12 (collinear), so its ankle rises 0.31 of the leg; no frame sits on the 0.85 floor (frame 8: 0.845). */
+  const fL = (i: number): number => (i < 6 || i > 18 ? 1 : 1 - 0.31 * Math.sin(((i - 6) / 12) * Math.PI));
+  const STILL: Motion = { ...BASE, n: N, dt: DT, trunk: () => 90, rt: () => THIGH, rs: () => SHIN, lt: () => THIGH, ls: () => SHIN, hip: () => [0, 0] };
+  /** The rig leg's vertical extent along the pose's angles, units (80 and 70 at −95° and −97°); the left rig leg at setup is straight, 150 units. */
+  const WY = Math.abs(80 * Math.sin(THIGH * RAD) + 70 * Math.sin(SHIN * RAD));
+  const RIG_LEG = 150;
+  function liftPose(): Record<string, unknown> {
+    return poseDoc(STILL, (i, j) => {
+      const hip = j.l_hip!.at as Pt;
+      const knee = add(hip, dir(THIGH, 80 * fL(i)));
+      j.l_knee = { state: 'observed', at: knee, score: 0.9 };
+      j.l_ankle = { state: 'observed', at: add(knee, dir(SHIN, 70 * fL(i))), score: 0.9 };
     });
   }
-
-  function liftRatioOnSpan(buildDir: string): number {
-    const doc = loadBuild(buildDir);
-    const poses = poseRawAnimation(doc, 'dance', Array.from({ length: N - 1 }, () => DT), {}, 'animation');
-    const ratios: number[] = [];
-    const seqLift = 9.4; // 143.2 - 133.8 px (rig mean leg 150u / sequence straight leg 150px = 1.0 u/px)
-    for (let i = 18; i < N; i++) {
-      const b = byName(poses[i]!.bones);
-      const rShin = b.get('leg_r1')!;
-      const lShin = b.get('leg_l1')!;
-      const rAnkleY = rShin.worldY + rShin.c * 69.5;
-      const lAnkleY = lShin.worldY + lShin.c * 70.5;
-      ratios.push((rAnkleY - lAnkleY) / seqLift);
-    }
-    ratios.sort((a, b) => a - b);
-    return ratios[Math.floor(ratios.length / 2)]!;
-  }
-
-  test('weights reference straight length by each leg segment\'s setup bone share and records clamped asked values in LEG-SCALE and report.json', () => {
-    const c = makeAsymmetricLegCase();
+  type Shift = { units: number; legLengths: number } | null;
+  type Free = { side: string; frames: Array<[number, number]>; count: number; above: Shift; below: Shift };
+  type Rep = {
+    legScale: Array<{ bone: string; straight: number; limits: [number, number]; ratio: { min: number; median: number; max: number }; free?: Free }>;
+    feet: { legLength: { r: number; l: number }; straight: { r: number; l: number }; rigLeg: { r: number; l: number }; segments: Array<{ bone: string; straight: number; ratio: { min: number; median: number; max: number } }> };
+    stance: { tolerance: number; runs: Array<{ state: string; side: string; frames: [number, number]; absorbed?: true; moved?: Free }> };
+  };
+  const run = (extra: string[], cliPath = CLI) => {
+    const c = setup({ pose: liftPose() });
     const report = join(c.dir, 'report.json');
-    const r = retarget(c, ['--leg-scale', '0.8,1.05', '--plant-feet', '--stance', '0.04', '--report', report]);
+    const r = retarget(c, [...extra, '--report', report], cliPath);
+    return { c, r, rep: r.status === 0 ? (JSON.parse(readFileSync(report, 'utf8')) as Rep) : null };
+  };
+  const FLAGS = ['--leg-scale', '0.85,1.05', '--plant-feet', '--stance', '0.07'];
+  /** numpy's linear percentile, independent of src/. */
+  const pct = (xs: number[], q: number): number => {
+    const s = [...xs].sort((a, b) => a - b);
+    const pos = q * (s.length - 1);
+    const lo = Math.floor(pos);
+    const hi = Math.min(s.length - 1, lo + 1);
+    return s[lo]! + (s[hi]! - s[lo]!) * (pos - lo);
+  };
+
+  test('LEG-SCALE names its unit in px and in FEET\'s leg length, and prints what the clamps did to the free ankle, derived from the report\'s own fields', () => {
+    const { r, rep } = run(FLAGS);
     expect(r.stderr).toBe('');
     expect(r.status).toBe(0);
+    const ls = linesOf(r, 'LEG-SCALE');
+    const l0 = rep!.legScale.find((x) => x.bone === 'leg_l0')!;
+    const line = ls.find((x) => x.includes('bone "leg_l0"'))!;
+    // The straight length against FEET's leg length, and the limits in px — each from the report's fields.
+    expect(line).toContain(`straight length ${l0.straight.toFixed(1)}px (larger 95th percentile of ${N} frames, both legs) = ${(l0.straight / rep!.feet.legLength.l).toFixed(3)} of FEET's leg length (median hip → ankle, l ${rep!.feet.legLength.l.toFixed(1)}px)`);
+    expect(line).toContain(`scalex keyed in [0.85, 1.05] of the straight length (${(0.85 * l0.straight).toFixed(1)}–${(1.05 * l0.straight).toFixed(1)}px): `);
+    // The free ankle: clamped at 0.85 where the picture folds it to fL < 0.85 (frames 8–16), it hangs (0.85 − fL) of the
+    // rig leg's vertical extent below the picture's. Recomputed here from the fixture, not from src/.
+    const free = l0.free!;
+    expect(free.side).toBe('l');
+    expect(free.frames).toEqual([[8, 16]]);
+    expect(free.count).toBe(9);
+    expect(free.above).toBeNull();
+    const want = ((0.85 - fL(12)) * WY) / RIG_LEG;
+    expect(Math.abs(free.below!.legLengths - want)).toBeLessThan(1e-4);
+    expect(rep!.feet.rigLeg.l).toBeCloseTo(RIG_LEG, 3);
+    expect(free.below!.legLengths).toBeCloseTo(free.below!.units / rep!.feet.rigLeg.l, 12);
+    expect(line).toContain(`; its leg free (the other foot supporting) on 9 of its 9 clamped frame(s) (frames 8–16): the clamps on that leg left the free ankle up to ${free.below!.legLengths.toFixed(4)} leg lengths (${(free.below!.legLengths * rep!.feet.legLength.l).toFixed(1)} px of FEET's) below the picture's (the leg at picture length ÷ straight) (leg lengths: the rig's l leg at setup, thigh origin → ankle, ${rep!.feet.rigLeg.l.toFixed(1)} units)`);
+    // The supporting leg is never clamped here: no free clause.
+    expect(ls.find((x) => x.includes('bone "leg_r0"'))).not.toContain('free');
+  }, SLOW);
 
-    const legLines = linesOf(r, 'LEG-SCALE');
-    expect(legLines[0]).toContain('chain "leg_r" bone "leg_r0" (r_hip → r_knee): straight length 78.8px');
-    expect(legLines[1]).toContain('chain "leg_r" bone "leg_r1" (r_knee → r_ankle): straight length 69.5px');
-    expect(legLines[1]).toContain('6 frame(s) under 0.8, clamped (frames 18–23) (asked 0.791)');
-    expect(legLines[2]).toContain('chain "leg_l" bone "leg_l0" (l_hip → l_knee): straight length 81.2px');
-    expect(legLines[3]).toContain('chain "leg_l" bone "leg_l1" (l_knee → l_ankle): straight length 70.5px');
+  test('STANCE prints its unit in px and as a share of the straight leg, from the report\'s fields; "height kept" is absent on the frames the clamp moved', () => {
+    const { r, rep } = run(FLAGS);
+    expect(r.status).toBe(0);
+    const st = linesOf(r, 'STANCE');
+    const { legLength, straight } = rep!.feet;
+    const tol = rep!.stance.tolerance;
+    expect(st[0]).toBe(`STANCE unit: --stance ${tol} is in FEET's leg length (each side's median picture length hip → ankle, r ${legLength.r.toFixed(1)} / l ${legLength.l.toFixed(1)} px), not a straight length (a 95th percentile, as LEG-SCALE reads a segment's: the straight leg hip → ankle r ${straight.r.toFixed(1)} / l ${straight.l.toFixed(1)} px): ${tol} leg lengths = r ${(tol * legLength.r).toFixed(1)} / l ${(tol * legLength.l).toFixed(1)} px = r ${((tol * legLength.r) / straight.r).toFixed(4)} / l ${((tol * legLength.l) / straight.l).toFixed(4)} of the straight leg`);
+    const lifted = rep!.stance.runs.find((x) => x.state === 'lifted' && x.absorbed !== true)!;
+    expect(lifted.frames).toEqual([7, 17]);
+    expect(lifted.moved!.frames).toEqual([[8, 16]]);
+    expect(lifted.moved!.count).toBe(9);
+    const line = st.find((x) => x.startsWith('STANCE lifted:'))!;
+    expect(line).toContain(`the tolerance ${tol} leg lengths (r ${(tol * legLength.r).toFixed(1)} / l ${(tol * legLength.l).toFixed(1)} px)`);
+    expect(line).not.toMatch(/; the pose's height kept$/);
+    expect(line).toContain(`the pose's height kept on 2 of its 11 frame(s); on 9 (frames 8–16) --leg-scale's clamps moved the free ankle off it, up to ${lifted.moved!.below!.legLengths.toFixed(4)} leg lengths`);
+  }, SLOW);
 
-    const rep = JSON.parse(readFileSync(report, 'utf8')) as {
-      legScale: Array<{
-        bone: string;
-        straight: number;
-        clamped: Array<{ frames: [number, number]; times: [number, number]; limit: 'low' | 'high'; asked: { min: number; max: number } }>;
-      }>;
-    };
-    const r0 = rep.legScale.find((s) => s.bone === 'leg_r0')!;
-    const r1 = rep.legScale.find((s) => s.bone === 'leg_r1')!;
-    const l0 = rep.legScale.find((s) => s.bone === 'leg_l0')!;
-    const l1 = rep.legScale.find((s) => s.bone === 'leg_l1')!;
-    expect(r0.straight).toBeCloseTo(78.8, 3);
-    expect(r1.straight).toBeCloseTo(69.5, 3);
-    expect(l0.straight).toBeCloseTo(81.2, 3);
-    expect(l1.straight).toBeCloseTo(70.5, 3);
-    expect(r1.clamped).toHaveLength(1);
-    expect(r1.clamped[0]!.frames).toEqual([18, 23]);
-    expect(r1.clamped[0]!.limit).toBe('low');
-    expect(r1.clamped[0]!.times[0]).toBeCloseTo(18 * DT, 5);
-    expect(r1.clamped[0]!.times[1]).toBeCloseTo(23 * DT, 5);
-    expect(r1.clamped[0]!.asked.min).toBeCloseTo(55.0 / 69.5, 6);
-    expect(r1.clamped[0]!.asked.max).toBeCloseTo(55.0 / 69.5, 6);
+  test('control: with the floor under the fold (0.5) nothing is clamped, so the lifted run keeps the pose\'s height and says so', () => {
+    const { r, rep } = run(['--leg-scale', '0.5,1.05', '--plant-feet', '--stance', '0.07']);
+    expect(r.status).toBe(0);
+    const lifted = rep!.stance.runs.find((x) => x.state === 'lifted' && x.absorbed !== true)!;
+    expect(lifted.moved).toBeUndefined();
+    expect(linesOf(r, 'STANCE').find((x) => x.startsWith('STANCE lifted:'))).toMatch(/; the pose's height kept$/);
+    for (const l of rep!.legScale) expect(l.free).toBeUndefined();
+  }, SLOW);
 
-    const ratio = liftRatioOnSpan(c.build);
-    expect(ratio).toBeCloseTo(8.8 / 9.4, 3);
-    expect(ratio).toBeGreaterThanOrEqual(0.85);
-    expect(ratio).toBeLessThanOrEqual(1.15);
+  test('the FEET segment lines print without --leg-scale, and their min · median · max are recomputed from the sequence; with --leg-scale they are LEG-SCALE\'s', () => {
+    const { c, r, rep } = run([]);
+    expect(r.status).toBe(0);
+    expect(linesOf(r, 'LEG-SCALE')).toEqual([]);
+    const doc = JSON.parse(readFileSync(c.pose, 'utf8')) as { frames: Array<{ people: Array<{ joints: Record<string, { at: Pt }> }> }> };
+    const at = (i: number, j: string) => doc.frames[i]!.people[0]!.joints[j]!.at;
+    const len = (s: 'r' | 'l', a: string, b: string) => doc.frames.map((_, i) => Math.hypot(at(i, `${s}_${b}`)[0] - at(i, `${s}_${a}`)[0], at(i, `${s}_${b}`)[1] - at(i, `${s}_${a}`)[1]));
+    const feet = linesOf(r, 'FEET');
+    for (const [bone, a, b] of [['leg_r0', 'hip', 'knee'], ['leg_r1', 'knee', 'ankle'], ['leg_l0', 'hip', 'knee'], ['leg_l1', 'knee', 'ankle']] as const) {
+      const side = bone.includes('_r') ? 'r' : 'l';
+      const straight = Math.max(pct(len('r', a, b), 0.95), pct(len('l', a, b), 0.95));
+      const ratio = len(side, a, b).map((x) => x / straight).sort((p, q) => p - q);
+      const want = { min: ratio[0]!, median: (ratio[N / 2 - 1]! + ratio[N / 2]!) / 2, max: ratio[N - 1]! };
+      const seg = rep!.feet.segments.find((x) => x.bone === bone)!;
+      expect(Math.abs(seg.straight - straight)).toBeLessThan(1e-9);
+      for (const k of ['min', 'median', 'max'] as const) expect(Math.abs(seg.ratio[k] - want[k])).toBeLessThan(1e-9);
+      const line = feet.find((x) => x.includes(`bone "${bone}"`))!;
+      expect(line).toContain(`min ${want.min.toFixed(4)} · median ${want.median.toFixed(4)} · max ${want.max.toFixed(4)}`);
+    }
+    expect(rep!.feet.segments.find((x) => x.bone === 'leg_l0')!.ratio.min).toBeCloseTo(fL(12), 6);
+    // With --leg-scale the same reading is LEG-SCALE's straight and ratio.
+    const withFlag = run(FLAGS).rep!;
+    for (const l of withFlag.legScale) {
+      const seg = withFlag.feet.segments.find((x) => x.bone === l.bone)!;
+      expect(seg.straight).toBe(l.straight);
+      expect(seg.ratio).toEqual(l.ratio);
+    }
+  }, SLOW);
 
-    // Mutant (Bar 3): pooling the straight reference length across both legs without setup-bone weighting pushes the lifted foot ratio past 1.15.
+  test('the readings move no key: motion.json is byte-identical with the reading removed (mutant), and on the public example to its bytes before #237', () => {
     mkdirSync(MUTANTS, { recursive: true });
-    const d = mkdtempSync(join(MUTANTS, 'm225-'));
+    const d = mkdtempSync(join(MUTANTS, 'm237-'));
     try {
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const pRet = join(d, 'src', 'retarget-legs.ts');
-      const srcRet = readFileSync(pRet, 'utf8');
-      const fromRet = 'const ls = legScaleOf(seg.lengths, limits, straightByKind.get(seg.kind)! * rigShareOf(seg));';
-      expect(srcRet.split(fromRet)).toHaveLength(2);
-      writeFileSync(pRet, srcRet.replace(fromRet, 'const ls = legScaleOf(seg.lengths, limits, straightByKind.get(seg.kind)!);'));
+      const path = join(d, 'src', 'retarget-plant.ts');
+      const from = 'if (legScaleOn && feet !== null && legPath !== null && rigLeg !== null';
+      const before = readFileSync(path, 'utf8');
+      expect(before.split(from)).toHaveLength(2);
+      writeFileSync(path, before.replace(from, 'if (false && legScaleOn && feet !== null && legPath !== null && rigLeg !== null'));
+      const a = run(FLAGS);
+      const b = run(FLAGS, join(d, 'cli.ts'));
+      expect(b.r.status).toBe(0);
+      expect(b.rep!.legScale.some((l) => l.free !== undefined)).toBe(false);
+      expect(a.rep!.legScale.some((l) => l.free !== undefined)).toBe(true);
+      expect(readFileSync(b.c.out)).toEqual(readFileSync(a.c.out));
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
+    // The public example, measured at v0.31.1 (47d0575) before #237 with the same flags.
+    const BEFORE: Array<[string[], string]> = [
+      [[], 'bd1ca2506217c21769169b884a306ad2defabaadecb93abd0572969291aa2e59'],
+      [['--leg-scale', '0.8,1.05'], '8c265adfa4afc2608d4cc5c9da85ac2ddc4c3624775e931cb95d69dc693460df'],
+      [['--leg-scale', '0.8,1.05', '--plant-feet', '--stance', '0.07'], '2f39a35e90cb2e543125a8f2db349bb79babec8d322c3e3fd49417191457dabd'],
+    ];
+    const ex = join(ROOT, 'examples', 'wave');
+    for (const [flags, sha] of BEFORE) {
+      const out = join(tempDir(), 'wave.motion.json');
+      const r = cli(['retarget', '--rig', join(ex, 'rig'), '--map', join(ex, 'map.json'), '--pose', join(ex, 'pose.json'), '--out', out, ...flags]);
+      expect(r.status).toBe(0);
+      expect(createHash('sha256').update(readFileSync(out)).digest('hex')).toBe(sha);
+    }
+  }, SLOW);
 
-      const cMut = makeAsymmetricLegCase();
-      const rMut = retarget(cMut, ['--leg-scale', '0.8,1.05', '--plant-feet', '--stance', '0.04'], join(d, 'cli.ts'));
-      expect(rMut.status).toBe(0);
-      const ratioMut = liftRatioOnSpan(cMut.build);
-      expect(ratioMut).toBeGreaterThan(1.15);
+  test('mutant: a clamp floor moved by +0.05 moves the printed shortfall by 0.05 of the rig leg\'s vertical extent', () => {
+    mkdirSync(MUTANTS, { recursive: true });
+    const d = mkdtempSync(join(MUTANTS, 'm237f-'));
+    try {
+      cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
+      cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
+      cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
+      const path = join(d, 'src', 'legs.ts');
+      const from = 'const scale = ratio.map((r) => Math.min(Math.max(r, limits[0]), limits[1]));';
+      const before = readFileSync(path, 'utf8');
+      expect(before.split(from)).toHaveLength(2);
+      writeFileSync(path, before.replace(from, 'const scale = ratio.map((r) => Math.min(Math.max(r, limits[0] + 0.05), limits[1]));'));
+      const ok = run(FLAGS).rep!.legScale.find((x) => x.bone === 'leg_l0')!.free!.below!.legLengths;
+      const m = run(FLAGS, join(d, 'cli.ts'));
+      expect(m.r.status).toBe(0);
+      const moved = m.rep!.legScale.find((x) => x.bone === 'leg_l0')!.free!.below!.legLengths;
+      console.log(`  mutant "clamp floor +0.05": free ankle shortfall ${ok.toFixed(4)} → ${moved.toFixed(4)} leg lengths`);
+      expect(Math.abs(moved - ok - (0.05 * WY) / RIG_LEG)).toBeLessThan(1e-4);
+      expect(linesOf(m.r, 'LEG-SCALE').find((x) => x.includes('bone "leg_l0"'))).toContain(`up to ${moved.toFixed(4)} leg lengths`);
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
+  }, SLOW);
+
+  test('mutant: printing "height kept" without reading the clamp says it on the lifted run the clamp moved, and the STANCE test is red', () => {
+    mkdirSync(MUTANTS, { recursive: true });
+    const d = mkdtempSync(join(MUTANTS, 'm237k-'));
+    try {
+      cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
+      cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
+      cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
+      const path = join(d, 'src', 'run.ts');
+      const from = `if (r.moved === undefined) return "the pose's height kept";`;
+      const before = readFileSync(path, 'utf8');
+      expect(before.split(from)).toHaveLength(2);
+      writeFileSync(path, before.replace(from, `return "the pose's height kept";`));
+      const m = run(FLAGS, join(d, 'cli.ts'));
+      expect(m.r.status).toBe(0);
+      expect(m.rep!.stance.runs.find((x) => x.state === 'lifted' && x.absorbed !== true)!.moved!.count).toBe(9);
+      expect(linesOf(m.r, 'STANCE').find((x) => x.startsWith('STANCE lifted:'))).toMatch(/; the pose's height kept$/);
     } finally {
       rmSync(d, { recursive: true, force: true });
     }
