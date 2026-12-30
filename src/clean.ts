@@ -297,7 +297,10 @@ export function spikesOf(xs: Series, limit: number, loop: boolean, size = SPIKE_
 export function savitzkyGolay(xs: Series, window: number, loop: boolean): Series {
   if (window <= 1) return xs.map((p) => (p === null ? null : [p[0], p[1]]));
   const n = xs.length;
-  const h = window >> 1;
+  // Cut non-circular windows to the clip before iterating. Bit shifts
+  // would truncate a valid wide window to a signed 32-bit integer.
+  const half = Math.floor(window / 2);
+  const h = loop ? half : Math.min(half, n - 1);
   const cache = new Map<string, number[]>();
   return xs.map((p, i) => {
     if (p === null) return null;
@@ -705,8 +708,11 @@ export function clean(seq: PoseSequence, params: CleanParams, wanted: string | u
     lengths.push(Math.hypot(neck[0] - (r[0] + l[0]) / 2, neck[1] - (r[1] + l[1]) / 2));
   }
   if (lengths.length === 0) p.add('CLEAN_TRUNK', `${where} person "${person}": neck, r_hip and l_hip have a position together on none of its ${n} frame(s); the spike limit is ${SPIKE_TRUNKS} trunk lengths (neck → mid_hip), so there is no limit to read`);
+  const trunk = lengths.length === 0 ? 0 : median1(lengths);
+  if (lengths.length > 0 && (!Number.isFinite(trunk) || trunk <= 0)) {
+    p.add('CLEAN_TRUNK', `${where} person "${person}": median neck → mid_hip length over ${lengths.length} frame(s) is ${trunk}px; the spike and hold thresholds require a finite trunk length > 0px`);
+  }
   p.throwIfAny();
-  const trunk = median1(lengths);
   const limit = SPIKE_TRUNKS * trunk;
 
   // 1. Spikes.
