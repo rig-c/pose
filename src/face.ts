@@ -6,6 +6,11 @@
  * clipping, so motion changes at the extremes survive).
  */
 import type { BodyMap, FaceAxis, FaceMap, YawSet } from './map.ts';
+import { BODY_TURN_DEG, type BodyReading, type FaceAxisReading, type FaceReading, type YawSetSwitch } from './face-model.ts';
+import { corrOf, median, r3, spanOf } from './face-stats.ts';
+
+export { BODY_TURN_DEG, type BodyReading, type FaceAxisReading, type FaceReading, type FaceSpan, type YawSetSwitch } from './face-model.ts';
+export { bodyLine, faceLine } from './face-lines.ts';
 
 type Pt = [number, number];
 
@@ -20,110 +25,6 @@ export const FACE_KNEE = 0.8;
 
 /** Hysteresis in degrees for leaving a yaw-selected set (`leave = above - 10°`, `rig-c/pose#173`). */
 export const SET_HYSTERESIS_DEG = 10;
-
-export interface YawSetSwitch {
-  set: string;
-  above: number;
-  leave: number;
-  /** Inclusive `[first, last]` frame spans where the set is shown. */
-  spans: Array<[number, number]>;
-  /** Total number of attachment transitions (enter + leave boundaries inside the clip). */
-  swaps: number;
-  /** Any `hides` slot of this set that is also keyed by another track, with the track that keys it. */
-  hidesKeyed: Array<{ slot: string; by: string }>;
-}
-
-export interface FaceSpan {
-  min: number;
-  max: number;
-  range: number;
-}
-
-export interface FaceAxisReading {
-  bone: string;
-  slider?: string;
-  sliderTrack?: string;
-  limits: [number, number];
-  /** Knee thresholds `[kneeNeg, kneePos]` in degrees (`FACE_KNEE * limits`), inside which mapping is 1:1. */
-  knee: [number, number];
-  read: FaceSpan;
-  mapped: FaceSpan;
-  /** Peak-to-limit ratios `[kNeg, kPos]` in (0, 1] for negative and positive sides. */
-  scale: [number, number];
-  /** Spearman rank (monotone) correlation between the read angle and the mapped keys over the clip. */
-  corr: number;
-  /** Per-frame read angle in degrees, before range compression. */
-  raw: number[];
-  /** Per-frame mapped rotate key in degrees, rounded to 0.001°. */
-  keys: number[];
-}
-
-export interface FaceReading {
-  ears: boolean;
-  read: {
-    yaw: FaceSpan;
-    pitch: FaceSpan;
-    rawYaw: number[];
-    rawPitch: number[];
-  };
-  yaw?: FaceAxisReading;
-  pitch?: FaceAxisReading;
-  sets?: YawSetSwitch[];
-}
-
-const r3 = (v: number): number => {
-  const r = Math.round(v * 1000) / 1000;
-  return Object.is(r, -0) ? 0 : r;
-};
-
-function median(xs: readonly number[]): number {
-  const s = [...xs].sort((a, b) => a - b);
-  const m = s.length >> 1;
-  return s.length % 2 === 1 ? s[m]! : (s[m - 1]! + s[m]!) / 2;
-}
-
-function spanOf(xs: readonly number[]): FaceSpan {
-  let min = Infinity;
-  let max = -Infinity;
-  for (const x of xs) {
-    if (x < min) min = x;
-    if (x > max) max = x;
-  }
-  return { min: r3(min), max: r3(max), range: r3(max - min) };
-}
-
-function ranksOf(xs: readonly number[]): number[] {
-  const idx = xs.map((_, i) => i).sort((a, b) => xs[a]! - xs[b]!);
-  const out = new Array<number>(xs.length).fill(0);
-  for (let i = 0; i < idx.length;) {
-    let j = i;
-    while (j + 1 < idx.length && xs[idx[j + 1]!]! === xs[idx[i]!]!) j++;
-    const rank = 0.5 * (i + j);
-    for (let k = i; k <= j; k++) out[idx[k]!] = rank;
-    i = j + 1;
-  }
-  return out;
-}
-
-function corrOf(a: readonly number[], b: readonly number[]): number {
-  if (a.length < 2 || a.length !== b.length) return 1;
-  const ra = ranksOf(a);
-  const rb = ranksOf(b);
-  const ma = ra.reduce((x, y) => x + y, 0) / ra.length;
-  const mb = rb.reduce((x, y) => x + y, 0) / rb.length;
-  let num = 0;
-  let da = 0;
-  let db = 0;
-  for (let i = 0; i < ra.length; i++) {
-    const xa = ra[i]! - ma;
-    const xb = rb[i]! - mb;
-    num += xa * xb;
-    da += xa * xa;
-    db += xb * xb;
-  }
-  const den = Math.sqrt(da * db);
-  return den > 1e-9 ? r3(num / den) : 1;
-}
 
 /**
  * Eye-span foreshortening entry threshold `de < EAR_CHORD_K_DE * median(de)` (`rig-c/pose#189`):
@@ -338,43 +239,6 @@ export function readFace(
   };
 }
 
-const f1 = (x: number): string => x.toFixed(1);
-const sg = (x: number): string => `${x >= 0 ? '+' : '−'}${Math.abs(x).toFixed(1)}`;
-
-function formatYawSets(sets: readonly YawSetSwitch[] | undefined, raw: readonly number[]): string {
-  if (sets === undefined || sets.length === 0) return '';
-  const parts = sets.map((s) => {
-    const spanStr = s.spans.length === 0
-      ? 'none (0 swaps)'
-      : `${s.spans.map(([lo, hi]) => {
-          const slice = raw.slice(lo, hi + 1);
-          const sMin = Math.min(...slice);
-          const sMax = Math.max(...slice);
-          const where = lo === hi ? `frame ${lo}` : `frames ${lo}–${hi}`;
-          return `${where} (${lo === hi ? `${sg(sMax)}°` : `${sg(sMin)}° … ${sg(sMax)}°`})`;
-        }).join(', ')} (${s.swaps} swap${s.swaps === 1 ? '' : 's'})`;
-    const hidesStr = s.hidesKeyed.length === 0
-      ? ''
-      : `; hides keyed by another track: ${s.hidesKeyed.map((h) => `slot "${h.slot}" (${h.by})`).join(', ')}`;
-    return `set "${s.set}" (≥ ${s.above}°, leave < ${s.leave}°): ${spanStr}${hidesStr}`;
-  });
-  return `; sets ${parts.join('; ')}`;
-}
-
-export function faceLine(f: FaceReading): string {
-  const joints = f.ears ? 'nose against r_eye + l_eye, r_ear + l_ear' : 'nose against r_eye + l_eye (ears absent)';
-  const readPart = `read yaw ${sg(f.read.yaw.min)}° … ${sg(f.read.yaw.max)}° (${f1(f.read.yaw.range)}°), pitch ${sg(f.read.pitch.min)}° … ${sg(f.read.pitch.max)}° (${f1(f.read.pitch.range)}°)`;
-  const axes: string[] = [];
-  for (const name of ['yaw', 'pitch'] as const) {
-    const ax = f[name];
-    if (ax === undefined) continue;
-    const tgt = ax.slider !== undefined ? `slider "${ax.slider}"` : `bone "${ax.bone}"`;
-    axes.push(`${name} → ${tgt} [${ax.limits[0]}, ${ax.limits[1]}]° (knee [${ax.knee[0]}, ${ax.knee[1]}]°): ${sg(ax.mapped.min)}° … ${sg(ax.mapped.max)}° (scale ${ax.scale[0].toFixed(3)}/${ax.scale[1].toFixed(3)}, r=${ax.corr.toFixed(3)})`);
-  }
-  const mappedPart = axes.length === 0 ? '' : `; mapped ${axes.join(', ')}`;
-  return `${joints}: ${readPart}${mappedPart}${formatYawSets(f.sets, f.read.rawYaw)}`;
-}
-
 /**
  * Select yaw-switched sets (`rig-c/pose#173` Part 2):
  * - A set is entered when `raw[i] >= above` for at least `switchMin` seconds,
@@ -455,30 +319,6 @@ export function selectYawSets(
     }
     return { set: decl.set, above, leave, spans, swaps, hidesKeyed: [] };
   });
-}
-
-/** Threshold in degrees at or above which a frame is listed on `BODY` as needing a turned-body drawing (`rig-c/pose#173`). */
-export const BODY_TURN_DEG = 45;
-
-export interface BodyReading {
-  /** Camera-normalised standing widths in picture pixels (at frame 0's scale). */
-  standing: {
-    shoulder: number;
-    hip: number;
-  };
-  read: {
-    yaw: FaceSpan;
-    opening: FaceSpan;
-    rawYaw: number[];
-  };
-  /** Inclusive `[first, last]` frame spans where `|yaw| >= BODY_TURN_DEG` (`45°`). */
-  over45: Array<[number, number]>;
-  /** Frame indices where `|yaw| >= BODY_TURN_DEG` (`45°`). */
-  framesOver45: number[];
-  /** Present when the map declares `body.yaw`. */
-  yaw?: FaceAxisReading;
-  /** Present when the map declares `body.sets` or `body.yaw.sets`. */
-  sets?: YawSetSwitch[];
 }
 
 /**
@@ -609,25 +449,3 @@ export function readBody(
     ...(body?.yaw === undefined ? {} : { yaw: mapFaceAxis(yaw, body.yaw) }),
   };
 }
-
-export function bodyLine(b: BodyReading): string {
-  const openEnd = Math.min(b.read.rawYaw.length, 48) - 1;
-  const openAbs = Math.max(Math.abs(b.read.opening.min), Math.abs(b.read.opening.max));
-  const spans = b.over45.map(([lo, hi]) => {
-    const slice = b.read.rawYaw.slice(lo, hi + 1);
-    const sMin = Math.min(...slice);
-    const sMax = Math.max(...slice);
-    const where = lo === hi ? `frame ${lo}` : `frames ${lo}–${hi}`;
-    return `${where} (${lo === hi ? `${sg(sMax)}°` : `${sg(sMin)}° … ${sg(sMax)}°`})`;
-  });
-  const overPart = b.framesOver45.length === 0
-    ? `≥ ${BODY_TURN_DEG}°: none`
-    : `≥ ${BODY_TURN_DEG}° on ${b.framesOver45.length} frame(s): ${spans.join(', ')}`;
-  const head = `r_shoulder + l_shoulder, r_hip + l_hip (standing shoulder ${b.standing.shoulder.toFixed(1)}px, hip ${b.standing.hip.toFixed(1)}px): read yaw ${sg(b.read.yaw.min)}° … ${sg(b.read.yaw.max)}° (${f1(b.read.yaw.range)}°), opening (frames 0–${openEnd}) ${sg(b.read.opening.min)}° … ${sg(b.read.opening.max)}° (max |yaw| ${f1(openAbs)}°); ${overPart}`;
-  const tgt = b.yaw === undefined ? '' : b.yaw.slider !== undefined ? `slider "${b.yaw.slider}"` : `bone "${b.yaw.bone}"`;
-  const mappedPart = b.yaw === undefined
-    ? ''
-    : `; mapped yaw → ${tgt} [${b.yaw.limits[0]}, ${b.yaw.limits[1]}]° (knee [${b.yaw.knee[0]}, ${b.yaw.knee[1]}]°): ${sg(b.yaw.mapped.min)}° … ${sg(b.yaw.mapped.max)}° (scale ${b.yaw.scale[0].toFixed(3)}/${b.yaw.scale[1].toFixed(3)}, r=${b.yaw.corr.toFixed(3)})`;
-  return `${head}${mappedPart}${formatYawSets(b.sets, b.read.rawYaw)}`;
-}
-
