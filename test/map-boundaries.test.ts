@@ -8,7 +8,7 @@ const read = (fields: object) => readMap(document(fields), 'map');
 
 test('a constructor turn needs its own drawn angle', () => {
   const chains = [{ ...chain, bones: ['constructor'] }];
-  const turn = { constructor: [-5, 5] };
+  const turn: Record<string, [number, number]> = { constructor: [-5, 5] };
   expect(() => read({ chains, alternates: [{ ...set, turn }] })).toThrow(/MAP_ALT_TURN: .*constructor.*no "drawn"/);
   expect(read({ chains, alternates: [{ ...set, turn, drawn: { constructor: 0 } }] }).alternates[0]!.turn).toEqual(turn);
 });
@@ -40,7 +40,10 @@ test('empty, missing, duplicate and unknown map names are refused at their ownin
   expect(() => read({ chains: [{ ...chain, joints: ['r_hip', 'constructor'] }] })).toThrow(/MAP_JOINT_NAME/);
   expect(() => read({ chains: [{ ...chain, channel: 'rotate' }] })).toThrow(/MAP_KEYS/);
   expect(() => resolveMap(read({}), new Map(), 'map')).toThrow(/MAP_BONE_EXISTS/);
-  const rest = new Map([['thigh', { name: 'thigh', parent: null, active: true, length: 1, rotationX: 0, rotationY: 90, scaleX: 1, scaleY: 1, worldX: 0, worldY: 0, a: 1, b: 0, c: 0, d: 1 }]]);
+  const rest = new Map([['thigh', {
+    name: 'thigh', parent: null, active: true, length: 1, rotationX: 0, rotationY: 90,
+    scaleX: 1, scaleY: 1, worldX: 0, worldY: 0, a: 1, b: 0, c: 0, d: 1,
+  }]]);
   expect(() => resolveMap(read({}), rest, 'map')).not.toThrow();
   const duplicate = read({ chains: [chain, { ...chain, name: 'alias' }] });
   expect(() => resolveMap(duplicate, rest, 'map')).toThrow(/MAP_BONE_ONCE: .*leg.*alias/);

@@ -1,5 +1,5 @@
 import {
-  poseRawAnimation, type Pt, type Motion, BASE, dir, add, poseDoc, setup, loadBuild, byName,
+  poseRawAnimation, type Pt, type Motion, BASE, dir, add, poseDoc, loadBuild, byName,
 } from './retarget-fixture.ts';
 
 /** Both legs parallel, thigh at −95° and shin at −97° (Spine degrees), 80 and 70 px straight. */
