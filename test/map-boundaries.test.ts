@@ -8,7 +8,7 @@ const read = (fields: object) => readMap(document(fields), 'map');
 
 test('a constructor turn needs its own drawn angle', () => {
   const chains = [{ ...chain, bones: ['constructor'] }];
-  const turn: Record<string, [number, number]> = { constructor: [-5, 5] };
+  const turn = { constructor: [-5, 5] as [number, number] };
   expect(() => read({ chains, alternates: [{ ...set, turn }] })).toThrow(/MAP_ALT_TURN: .*constructor.*no "drawn"/);
   expect(read({ chains, alternates: [{ ...set, turn, drawn: { constructor: 0 } }] }).alternates[0]!.turn).toEqual(turn);
 });
