@@ -191,7 +191,7 @@ describe('the stillness hold (#91): a joint that has stopped is written at one p
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const path = join(d, 'src', 'clean.ts');
+      const path = join(d, 'src', 'clean-holds.ts');
       const from = 'if (gap < 0 || gap >= HOLD_BLEND) continue;';
       const before = readFileSync(path, 'utf8');
       expect(before.split(from)).toHaveLength(2);
@@ -240,7 +240,7 @@ describe('the stillness hold (#91): a joint that has stopped is written at one p
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const path = join(d, 'src', 'clean.ts');
+      const path = join(d, 'src', 'clean-holds.ts');
       const from = 'out[i] = [one.at[0] + w * (two.at[0] - one.at[0]), one.at[1] + w * (two.at[1] - one.at[1])];';
       const before = readFileSync(path, 'utf8');
       expect(before.split(from)).toHaveLength(2);
@@ -295,7 +295,7 @@ describe('the stillness hold (#91): a joint that has stopped is written at one p
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const path = join(d, 'src', 'clean.ts');
+      const path = join(d, 'src', 'clean-model.ts');
       const from = 'export const HOLD_MIN_SECONDS = 0.5;';
       const before = readFileSync(path, 'utf8');
       expect(before.split(from)).toHaveLength(2);
@@ -468,7 +468,7 @@ describe('the stillness hold (#91): a joint that has stopped is written at one p
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const path = join(d, 'src', 'clean.ts');
+      const path = join(d, 'src', 'clean-model.ts');
       const from = 'export const HOLD_EXCURSION = 6;';
       const before = readFileSync(path, 'utf8');
       expect(before.split(from)).toHaveLength(2);
@@ -524,7 +524,7 @@ describe('the stillness hold (#91): a joint that has stopped is written at one p
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const path = join(d, 'src', 'clean.ts');
+      const path = join(d, 'src', 'clean-holds.ts');
       const from = 'const group: readonly Body18[] = FACE.includes(name) ? FACE : [name];';
       const before = readFileSync(path, 'utf8');
       expect(before.split(from)).toHaveLength(2);

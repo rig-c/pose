@@ -90,7 +90,7 @@ describe('the edge: a frame whose 5-frame window a clip end cuts is not tested, 
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const path = join(d, 'src', 'clean.ts');
+      const path = join(d, 'src', 'clean-filters.ts');
       const from = 'return loop ? n >= size : i - h >= 0 && i + h < n;';
       const before = readFileSync(path, 'utf8');
       expect(before.split(from)).toHaveLength(2);
@@ -144,7 +144,7 @@ describe('mutants without the 5-frame median make the spike test red', () => {
         cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
         cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
         cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-        const path = join(d, 'src', 'clean.ts');
+        const path = join(d, 'src', 'clean-model.ts');
         const before = readFileSync(path, 'utf8');
         expect(before.split(mu.from)).toHaveLength(2);
         writeFileSync(path, before.replace(mu.from, mu.to));
