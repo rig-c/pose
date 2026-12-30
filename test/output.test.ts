@@ -249,7 +249,7 @@ describe('both bend refusals name "bend": "free" and when it is right (#238)', (
       cpSync(join(ROOT, 'src'), join(m, 'src'), { recursive: true });
       cpSync(CLI, join(m, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(m, 'package.json'));
-      const path = join(m, 'src', 'retarget.ts');
+      const path = join(m, 'src', 'retarget-targets.ts');
       const src = readFileSync(path, 'utf8');
       const from = 'state "bend": "free" on chain "${chain}"; ';
       expect(src.split(from)).toHaveLength(2);

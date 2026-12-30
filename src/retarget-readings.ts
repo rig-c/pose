@@ -2,10 +2,11 @@
 import { aimEnds, type Chain, type JointMap, type Rest } from './map.ts';
 import type { Problems } from './problems.ts';
 import type { SlotTrack } from './switch.ts';
+import type { Hold } from './retarget-points.ts';
 import type {
-  BendEvent, EndOn, Flip, HeadNodReading, Hold, MotionTrack, NodSkipped, PelvisReading,
+  BendEvent, EndOn, Flip, HeadNodReading, MotionTrack, NodSkipped, PelvisReading,
   RangeDemand, ReachOrigin, ReachReading, RetargetOptions, Short, SliderTrack, TorsoAnchor, Turn,
-} from './retarget.ts';
+} from './retarget-types.ts';
 
 /** A limb segment shorter than this fraction of its median picture length has its per-frame angle step capped at `SHORT_STEP_CAP` degrees (rig-c/pose#110). */
 export const SHORT_STEP_FRACTION = 0.6;

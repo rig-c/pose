@@ -1083,7 +1083,7 @@ describe('the pelvis tilts and the trunk reaches from the posed hip for the shou
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const path = join(d, 'src', 'retarget.ts');
+      const path = join(d, 'src', 'retarget-world.ts');
       const from = 'const r = turnAbove(parent, i) / DEG;';
       const before = readFileSync(path, 'utf8');
       expect(before.split(from)).toHaveLength(2);
@@ -1481,11 +1481,11 @@ describe('JITTER: each keyed bone against its map pair (#236)', () => {
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const path = join(d, 'src', 'retarget.ts');
+      const path = join(d, 'src', 'retarget-keys.ts');
       const from = '  // Keys: the bone\'s turn less the turn of the nearest mapped bone above it.\n';
       const before = readFileSync(path, 'utf8');
       expect(before.split(from)).toHaveLength(2);
-      writeFileSync(path, before.replace(from, `${from}  { const noisy = targets.get('leg_l1')!; for (let i = 0; i < n; i++) noisy[i] = noisy[i]! + (i % 2 === 0 ? 2 : -2); }\n`));
+      writeFileSync(path, before.replace(from, `${from}  { const noisy = direct.targets.get('leg_l1')!; for (let i = 0; i < n; i++) noisy[i] = noisy[i]! + (i % 2 === 0 ? 2 : -2); }\n`));
       const { lines, jitter } = run(join(d, 'cli.ts'));
       const w = worst(jitter);
       expect(w.bone).toBe('leg_l1');

@@ -137,7 +137,7 @@ describe('#334: the face and body yaw sets\' attachment keys sit half a frame be
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const path = join(d, 'src', 'retarget.ts');
+      const path = join(d, 'src', 'retarget-yaw.ts');
       const from = 'keys.push({ t: keyAtFrame(keyTimes, i), v });';
       const before = readFileSync(path, 'utf8');
       expect(before.split(from)).toHaveLength(2);

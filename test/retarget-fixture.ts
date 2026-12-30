@@ -503,7 +503,7 @@ export interface Mutation {
 export const MUTATIONS: Mutation[] = [
   {
     name: 'pictureAngle drops the y flip',
-    file: 'src/retarget.ts',
+    file: 'src/retarget-geometry.ts',
     from: 'return screenToSpineDegrees(Math.atan2(to[1] - from[1], to[0] - from[0]) * DEG);',
     to: 'return Math.atan2(to[1] - from[1], to[0] - from[0]) * DEG;',
   },
@@ -511,7 +511,7 @@ export const MUTATIONS: Mutation[] = [
     // The package measures landing against its own targets, which this mutant
     // flipped; with the hinge check out of the way only the known angles see it.
     name: 'pictureAngle drops the y flip, under --bends clamp',
-    file: 'src/retarget.ts',
+    file: 'src/retarget-geometry.ts',
     from: 'return screenToSpineDegrees(Math.atan2(to[1] - from[1], to[0] - from[0]) * DEG);',
     to: 'return Math.atan2(to[1] - from[1], to[0] - from[0]) * DEG;',
     args: ['--bends', 'clamp'],
@@ -519,13 +519,13 @@ export const MUTATIONS: Mutation[] = [
   },
   {
     name: 'the key adds the parent\'s turn instead of subtracting it',
-    file: 'src/retarget.ts',
+    file: 'src/retarget-keys.ts',
     from: 'const raw = turn(b, i) - (above === null ? 0 : turn(above, i));',
     to: 'const raw = turn(b, i) + (above === null ? 0 : turn(above, i));',
   },
   {
     name: 'the keys are not unwrapped across frames',
-    file: 'src/retarget.ts',
+    file: 'src/retarget-keys.ts',
     from: 'const v = i === 0 ? wrap(raw) : prev + wrap(raw - prev);',
     to: 'const v = wrap(raw);',
   },

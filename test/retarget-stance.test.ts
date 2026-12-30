@@ -175,7 +175,7 @@ describe('#225: per-leg setup-weighted straight length and clamped asked values 
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const pRet = join(d, 'src', 'retarget.ts');
+      const pRet = join(d, 'src', 'retarget-legs.ts');
       const srcRet = readFileSync(pRet, 'utf8');
       const fromRet = 'const ls = legScaleOf(seg.lengths, limits, straightByKind.get(seg.kind)! * rigShareOf(seg));';
       expect(srcRet.split(fromRet)).toHaveLength(2);
@@ -327,7 +327,7 @@ describe('crouch-invariant per-frame figure scale across support spans (#226)', 
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const pRet = join(d, 'src', 'retarget.ts');
+      const pRet = join(d, 'src', 'retarget-camera.ts');
       const srcRet = readFileSync(pRet, 'utf8');
       const fromRet = 'const segH =';
       expect(srcRet.split(fromRet)).toHaveLength(2);
@@ -447,7 +447,7 @@ describe('continuous figure scale across inter-span airborne gaps (#231)', () =>
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const pRet = join(d, 'src', 'retarget.ts');
+      const pRet = join(d, 'src', 'retarget-camera.ts');
       const srcRet = readFileSync(pRet, 'utf8');
       const fromRet = 'if (a <= b && ms[k + 1]! > ms[k]!) {';
       expect(srcRet.split(fromRet)).toHaveLength(2);
@@ -600,7 +600,7 @@ describe('#237: --stance and --leg-scale name their unit, and LEG-SCALE and STAN
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const path = join(d, 'src', 'retarget.ts');
+      const path = join(d, 'src', 'retarget-plant.ts');
       const from = 'if (legScaleOn && feet !== null && legPath !== null && rigLeg !== null';
       const before = readFileSync(path, 'utf8');
       expect(before.split(from)).toHaveLength(2);
@@ -804,7 +804,7 @@ describe('#242: "in-place" is the sequence\'s property — its supports and its 
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const path = join(d, 'src', 'retarget.ts');
+      const path = join(d, 'src', 'retarget-legs.ts');
       const src = readFileSync(path, 'utf8');
       const from = 'const inPlace = opts.travel === TRAVEL_IN_PLACE;';
       expect(src.split(from)).toHaveLength(2);

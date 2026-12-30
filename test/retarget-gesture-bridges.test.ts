@@ -267,7 +267,7 @@ describe('#206: gesture-set bridges interpolate in joint space, apply set.suppor
         const swFrom = 'const parentTg = parentBone !== undefined ? targets.get(parentBone) : undefined;';
         expect(swSrc.split(swFrom)).toHaveLength(2);
         writeFileSync(pSw, swSrc.replace(swFrom, 'const parentTg = undefined;'));
-        const pRet = join(dM1, 'src', 'retarget.ts');
+        const pRet = join(dM1, 'src', 'retarget-bridges.ts');
         const src = readFileSync(pRet, 'utf8');
         const from1 = 'const parentTg = bIdx > 0 ? targets.get(ch.bones[bIdx - 1]!) : undefined;';
         const from2 = 'targets.get(bR1)![i] = wrap(inR1 + 0.45 * wrap(aR0 - drawnR0));\n            targets.get(bL1)![i] = wrap(inL1 + 0.45 * wrap(aL0 - drawnL0));';
@@ -288,7 +288,7 @@ describe('#206: gesture-set bridges interpolate in joint space, apply set.suppor
 
       // Mutant 2: set.support applied from Math.min(loGap, loShow) without bridging loGap..loShow-1, snapping frame 19 to K3's -80° support pose while K2 is still shown.
       {
-        const pRet = join(dM2, 'src', 'retarget.ts');
+        const pRet = join(dM2, 'src', 'retarget-bridges.ts');
         const src = readFileSync(pRet, 'utf8');
         const from = 'for (let i = loShow; i <= hiShow; i++) solveSupportChainFrame(set, c, i);\n          if (loGap < loShow && loGap >= 1) {';
         expect(src.split(from)).toHaveLength(2);
@@ -315,7 +315,7 @@ describe('#206: gesture-set bridges interpolate in joint space, apply set.suppor
         const from = 'if (isTightSet(picked, cn)) cClamp.get(cn)![i] = picked;';
         expect(src.split(from)).toHaveLength(2);
         writeFileSync(pSw, src.replace(from, ''));
-        const pRet = join(dM3, 'src', 'retarget.ts');
+        const pRet = join(dM3, 'src', 'retarget-bridges.ts');
         const retSrc = readFileSync(pRet, 'utf8');
         const retFrom = 'if (set.anchor === undefined && set.symmetric !== true && set.support === undefined && loShow < s.frames[0]) {';
         expect(retSrc.split(retFrom)).toHaveLength(2);
@@ -440,7 +440,7 @@ describe('#207: symmetric gesture set solves the diamond in the chest-local fram
       cpSync(join(ROOT, 'src'), join(dM, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(dM, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(dM, 'package.json'));
-      const pRet = join(dM, 'src', 'retarget.ts');
+      const pRet = join(dM, 'src', 'retarget-gestures.ts');
       const src = readFileSync(pRet, 'utf8');
       const from1 = 'if (Math.abs(wrap(drawnR0 + drawnL0 - 180)) > 1 && (hc0[0] - erDrawnX > lR1 || elDrawnX - hc0[0] > lL1)) {';
       const from2 = 'const eyr = SR0[1] + lR0 * Math.sin((ar + dR0) / DEG);\n        const eyl = SL0[1] + lL0 * Math.sin((al + dL0) / DEG);';
@@ -725,7 +725,7 @@ describe('#218: adjacent gesture-set bridges interpolate across the full gap in 
         cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
       }
       // Mutant 1: disabling full-gap joint-space bridge interpolation produces a > 10° |Δ²| kink on frames 29..31 and raises frame 29's step past 13.5°.
-      const pRet = join(dM1, 'src', 'retarget.ts');
+      const pRet = join(dM1, 'src', 'retarget-bridges.ts');
       const srcRet = readFileSync(pRet, 'utf8');
       const fromRet = 'if (i0 >= 0 && prevSw!.chains.includes(cn) && s.frames[0] - i0 >= 2 && chainShownInBridge) {';
       expect(srcRet.split(fromRet)).toHaveLength(2);
