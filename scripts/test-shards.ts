@@ -11,7 +11,14 @@ const read = (p: string) => readFileSync(join(ROOT, p), 'utf8');
 const walk = (dir: string): string[] => readdirSync(join(ROOT, dir), { withFileTypes: true }).sort((a,b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0).flatMap(e => e.isDirectory() ? walk(`${dir}/${e.name}`) : [`${dir}/${e.name}`]);
 const testPath = (p: string) => /[._](test|spec)\.[cm]?[jt]sx?$/.test(p);
 const source = (p: string) => ts.createSourceFile(p, read(p), ts.ScriptTarget.Latest, true);
-const canonical = (p: string) => p === 'test/retarget-later.test.ts' ? 'test/retarget.test.ts' : p;
+// Split suites keep the original file's frozen generated-import hashes.
+const splitSources = new Map([
+  ['test/retarget-later.test.ts', 'test/retarget.test.ts'],
+  ['test/switch-behind.test.ts', 'test/switch.test.ts'],
+  ['test/switch-front.test.ts', 'test/switch.test.ts'],
+  ['test/switch-gesture.test.ts', 'test/switch.test.ts'],
+]);
+const canonical = (p: string) => splitSources.get(p) ?? p;
 
 interface Baseline {
   files: Record<string, number>;
