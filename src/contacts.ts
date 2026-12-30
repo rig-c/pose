@@ -28,23 +28,13 @@
  * else, at the cover's start, the support on the frame before (the reading
  * without keys); a run none of those name keeps the reading without keys (`kept`).
  */
-import type { Feet, Side } from './legs.ts';
+import type { ContactKeys, ContactKeysReading, ContactSide, Feet, Side } from './legs-model.ts';
 import { isObject, parseJson, Problems, refuseUnknownKeys, typeName } from './problems.ts';
 
 export const CONTACT_KEYS_SPEC = 'rig-pose-contact-keys/1';
 
-/** A contact key's value: the foot down, both, or none (flight). */
-export type ContactSide = Side | 'both' | 'none';
+export type { ContactKeys, ContactKeysReading, ContactSide } from './legs-model.ts';
 const VALUES: readonly ContactSide[] = ['l', 'r', 'both', 'none'];
-
-export interface ContactKeys {
-  /** The file's keys, as read: strictly increasing frames within the sequence's span. */
-  keys: Array<{ frame: number; side: ContactSide }>;
-  /** Per frame, the key in force (the last key at or before the frame), or null before the first key. */
-  key: Array<ContactSide | null>;
-  /** The frames of keys no frame takes: the next key comes before the next whole frame (two keys between two frames). */
-  unreached: number[];
-}
 
 /**
  * `rig-pose-contact-keys/1`, read against a sequence of `frames` frames. Every
@@ -92,25 +82,6 @@ export function readContactKeys(text: string, where: string, frames: number): Co
     if (at >= 0) reached.add(at);
   }
   return { keys, key, unreached: keys.filter((_, k) => !reached.has(k)).map((k) => k.frame) };
-}
-
-/** rig-c/pose#303: what the contact keys did to a clip's support, set on `Feet` by `contactKeysOf`. */
-export interface ContactKeysReading {
-  keys: ContactKeys['keys'];
-  /** Per frame, the key in force, or null before the first key. */
-  key: Array<ContactSide | null>;
-  /** The first frame a key covers; every frame from it to the last is covered. */
-  from: number;
-  /** Per frame, the support read without the keys (#280's or ankle height's). */
-  before: Array<Side | null>;
-  /** Per frame, whether a key decided its support (false outside the cover, and on a `both` run no side names, `kept`). */
-  keyed: boolean[];
-  /** The frames of `both` runs that keep the reading without keys: no keyed support before, no single-foot key after. */
-  kept: number[];
-  /** Runs of frames whose support the keys changed: the support without them (`was`) and with them (`now`; null: flight). */
-  changed: Array<{ frames: [number, number]; was: Side | null; now: Side | null }>;
-  /** As `ContactKeys.unreached`. */
-  unreached: number[];
 }
 
 /**

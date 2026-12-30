@@ -83,13 +83,20 @@
  * selection put it; it is the CLI's default, because on HQ's dancer the bounded
  * peak still raised the sets' ART-RANGE runs from 24 to 31 (#31, round 2).
  */
+import type { AlternateSet, JointMap, RigSlots } from './map.ts';
+import { PHASE_SIDE } from './map.ts';
+import type {
+  ShortSwitchInfo, SwitchOptions, Switches, Switch, FrameRun, PhaseSpan, SetRuns, SlotTrack,
+  AttachmentKey,
+} from './switch-types.ts';
+import { unaided, TURN_EPS, chainDistances, setDistances } from './switch-distance.ts';
+import type { MotionTrack, MotionKey } from './switch-types.ts';
+import { wrap } from './switch-angles.ts';
+import { boundMasks, runsOf, median } from './switch-report.ts';
+import { touches, competing, keyHandOffset } from './switch-groups.ts';
+import { r3, moveBoundaries, keyAtFrame } from './switch-timing.ts';
 import type { Side } from './legs.ts';
-import type { AlternateSet, JointMap, Phase, Rest, RigSlots } from './map.ts';
-import { descends, PHASE_SIDE } from './map.ts';
-import type { MotionKey, MotionTrack } from './retarget.ts';
-import { pictureAngle, wrap } from './retarget.ts';
-import type { MeshFolds } from './rigc.ts';
-import { boundMasks, median, runsOf } from './switch-report.ts';
+import { RANGE_SLACK } from './switch-coverage.ts';
 
 export { isRaised, raisedLine, RAISED_WITHIN, RAISED_WRIST_EYES, reachLimit, reachLine, twoBone } from './switch-ik.ts';
 export type { ByHip, Placement, Raised, ReachShort } from './switch-ik.ts';
@@ -98,263 +105,16 @@ export {
   switchBindLines, switchBinds, switchLine, switchMinLines, switchTurnLines,
 } from './switch-report.ts';
 export type { SwitchBind } from './switch-report.ts';
+export { SHORT_SWITCH_WEIGHT, chainDistances, setDistances, unaided, keyDrawnProblems } from './switch-distance.ts';
+export type {
+  ShortSwitchInfo, SwitchOptions, PhaseSpan, Move, Switch, AttachmentKey, SlotTrack,
+  ArtRange, Uncovered, FrameRun, SetRuns, Switches,
+} from './switch-types.ts';
+export { phaseGroupProblems } from './switch-groups.ts';
+export { speeds, MOVE_BOUND, keyAtFrame } from './switch-timing.ts';
+export { coveredChains, RANGE_SLACK, overflow, measureArt, uncoveredFolds, chainsMoving } from './switch-coverage.ts';
 
 export const SWITCH_LEAVE_HYSTERESIS = 15;
-export const SHORT_SWITCH_WEIGHT = 0.5;
-
-export interface ShortSwitchInfo {
-  cutoff: number;
-  fractions: ReadonlyMap<string, readonly number[]>;
-  weight?: number;
-}
-
-export interface SwitchOptions {
-  /** Degrees: the largest segment difference at which a set may show. */
-  switchTolerance: number;
-  /** Seconds: a run of one set shorter than this is dropped. */
-  switchMin: number;
-  /** Where a boundary is keyed: 'first' (the CLI's default) keeps the frame the selection gave it; 'peak' moves it to the fastest qualifying frame of its window (#31). */
-  switchAt: 'peak' | 'first';
-  /** Degrees above `switchTolerance` at which an entered set is left (#180; default: `SWITCH_LEAVE_HYSTERESIS` = 15). */
-  switchHysteresis?: number;
-  /** Foreshortened limb fractions for reduced weight in switch distance (#180). */
-  shortInfo?: ShortSwitchInfo;
-  /** Per chain, the reference pose's normalised wrist-from-shoulder offset on each frame, `(wrist - shoulder) / scale`, y down (#180). */
-  handOffsets?: ReadonlyMap<string, ReadonlyArray<readonly [number, number]>>;
-  /** The report's `feet.supports` (rig-c/pose#286): the spans a set with a `phase` shows on. Given only when a set declares one. */
-  phaseSupports?: ReadonlyArray<{ side: Side; frames: [number, number] }>;
-  /** --raised-by-head: an arm set is re-solved after selection (rig-c/pose#355's scope). */
-  raisedByHead?: boolean;
-}
-
-/** A phase set's span (rig-c/pose#286): its step side, and the support hand-overs it was switched on and off at. */
-export interface PhaseSpan {
-  step: Phase;
-  /** The supporting foot it shows on (left-step: the left foot is stepping, so the right foot supports). */
-  side: Side;
-  /** The hand-over it starts on: the frame, and the side that supported on the frame before (null: no foot). Null from the first frame. */
-  on: { frame: number; from: Side | null } | null;
-  /** The hand-over it ends on: the first frame after it, and the side that supports there (null: no foot). Null to the end. */
-  off: { frame: number; to: Side | null } | null;
-}
-
-/** One boundary of a span: where the selection put it, where it is keyed, and how fast the chains it changes move on each. */
-export interface Move {
-  /** The frame the boundary showed on as selected, then as keyed. */
-  frame: [number, number];
-  /** Signed: frames, and the seconds between the two frames' times. */
-  frames: number;
-  seconds: number;
-  /** The frames it could move to, after clipping: first and last. */
-  window: [number, number];
-  /** Degrees per frame on the old and the new frame: the largest |angular speed| over the segments of the chains it changes. */
-  speed: { old: number; new: number };
-}
-
-export interface Switch {
-  set: string;
-  chains: string[];
-  /** Slot → the attachment it shows over the span. */
-  slots: Record<string, string>;
-  /** Slots empty over the span. */
-  hides: string[];
-  /** Bone → the translate it holds over the span. */
-  offsets: Record<string, [number, number]>;
-  /** The frame time it shows from, and the time the base art comes back (the animation's end when it runs to the end). */
-  from: number;
-  to: number;
-  /** First and last frame index shown. */
-  frames: [number, number];
-  /** Over the frames shown, degrees. */
-  distance: { max: number; median: number };
-  /** Per bone the set has a `drawn` angle for: |wrap(target − drawn)| over the frames shown, degrees. */
-  artTurn: Record<string, { max: number; median: number }>;
-  /** rig-c/pose#355: per bone the set draws, the runs of frames it was end-on on (under `--short`'s cutoff), held at its drawn angle. Absent: none. */
-  endOnHeld?: Record<string, Array<[number, number]>>;
-  /** The boundary it starts on (null from the first frame) and the one it ends on (null to the end); a boundary between two sets is in both. */
-  moved: { on: Move | null; off: Move | null };
-  /** Only on a set with a `phase` (rig-c/pose#286): the step side and the hand-overs the span was switched on. */
-  phase?: PhaseSpan;
-  /** Only on a span of a set with a `bind` (rig-c/pose#360): shown because its frames are bound, not by distance. */
-  bound?: true;
-}
-
-export interface AttachmentKey {
-  t: number;
-  /** The attachment shown from `t`, or null for nothing. */
-  v: string | null;
-}
-export interface SlotTrack {
-  slot: string;
-  property: 'attachment';
-  keys: AttachmentKey[];
-}
-
-/** Inside a set's span, a bone turned from its drawn angle past its range: the demand for another drawing of that set. */
-export interface ArtRange {
-  set: string;
-  chain: string;
-  bone: string;
-  /** First and last frame of the run (spans merged across a gap of one frame). */
-  frames: [number, number];
-  seconds: number;
-  /** Degrees past the range, the most on any frame of the run. */
-  maxOverflow: number;
-  /** The signed art turn, wrap(target − drawn), on that frame. */
-  turn: number;
-  /** The bone's range, degrees. */
-  limits: [number, number];
-  /** Whether the bone was held at the limit (the set's `turn`) or followed the pose (its chain's `range` only). */
-  clamped: boolean;
-  /** --raised-by-head (#62): on a held upper arm, the most the re-aimed forearm left the wrist short of its placed point, eye distances; `turn` and `maxOverflow` are then the upper arm's on that frame. */
-  shortfall?: number;
-  /** `place: "by-hip"` (#93): the shortfall is in hip widths, the wrist placed against the hip. Absent: against the head, eye distances. */
-  anchor?: 'hip';
-}
-
-export interface Uncovered {
-  slot: string;
-  attachment: string;
-  /** The map's chains that move the mesh (the deepest of them). */
-  chains: string[];
-  /** The fold times, seconds, on which the slot still shows this mesh. */
-  times: number[];
-}
-
-/** One run of frames (rig-c/pose#279): first and last frame, how many, and the seconds the minimum span measured it by (first frame's time to the next frame's, the animation's end for the last). */
-export interface FrameRun {
-  frames: [number, number];
-  count: number;
-  seconds: number;
-}
-
-/**
- * rig-c/pose#279: per set selected by angle (not `phase`), the runs of frames on which it was the nearest set within
- * the tolerance (inside its `frames` window, before bridging, hysteresis and the minimum span), and the runs the
- * minimum span dropped — shorter than `switchMin` where they stood — on frames the set did not show in the end.
- */
-export interface SetRuns {
-  set: string;
-  nearest: FrameRun[];
-  suppressed: FrameRun[];
-  /** rig-c/pose#355: the runs on which its key was within the tolerance (inside its `frames` window), and the art turn of a bone it shows unaided was past the tolerance, so it was not a candidate there (it shows there only if the bridging or the hysteresis gives it the frame). */
-  turned: FrameRun[];
-}
-
-export interface Switches {
-  switches: Switch[];
-  /** rig-c/pose#279: one per set without a `phase` or a `bind` (rig-c/pose#360), in the map's order. */
-  runs: SetRuns[];
-  /** The `attachment` tracks, one per slot whose picture changes. */
-  slotTracks: SlotTrack[];
-  /** The offsets' `translate` tracks, one per bone a shown set offsets. */
-  offsetTracks: MotionTrack[];
-  /** Per switched or hidden slot, what it shows on each frame (null: nothing). */
-  shown: Map<string, Array<string | null>>;
-  /** Final source-set ownership per slot, only when an authored swing needs it. */
-  slotSets?: Map<string, Array<string | null>>;
-  /** Per set, its distance on each frame, degrees. */
-  distances: Map<string, number[]>;
-  /** Per chain, the behind-the-torso set spans (including same-set gap holds, #136) for `clampArt`. */
-  chainHolds?: Array<{ set: string; chain: string; frames: [number, number] }>;
-}
-
-/** Per set and chain, its distance to the pose on every frame: the largest segment difference over that chain (with foreshortened `SHORT` segments weighted by `SHORT_SWITCH_WEIGHT`, #180). */
-export function chainDistances(map: JointMap, targets: ReadonlyMap<string, readonly number[]>, n: number, shortInfo?: ShortSwitchInfo): Map<string, Map<string, number[]>> {
-  const out = new Map<string, Map<string, number[]>>();
-  const wShort = shortInfo?.weight ?? SHORT_SWITCH_WEIGHT;
-  for (const a of map.alternates) {
-    const byChain = new Map<string, number[]>();
-    for (const cn of a.chains) {
-      const c = map.chains.find((x) => x.name === cn)!;
-      const foldedKey = c.joints.length >= 3 && (() => {
-        const j0 = a.pose[c.joints[0]!];
-        const j1 = a.pose[c.joints[1]!];
-        const j2 = a.pose[c.joints[c.joints.length - 1]!];
-        return j0 !== undefined && j1 !== undefined && j2 !== undefined && Math.hypot(j2[0] - j0[0], j2[1] - j0[1]) <= Math.hypot(j1[0] - j0[0], j1[1] - j0[1]);
-      })();
-      const segs = c.bones.map((b, k) => {
-        const frac = shortInfo?.fractions.get(b);
-        const hasShort = frac !== undefined && frac.some((f) => f < shortInfo!.cutoff);
-        return {
-          asked: targets.get(b)!,
-          key: pictureAngle(a.pose[c.joints[k]!]!, a.pose[c.joints[k + 1]!]!),
-          frac,
-          alwaysShort: foldedKey && hasShort,
-        };
-      });
-      const d: number[] = [];
-      for (let i = 0; i < n; i++) {
-        d.push(
-          Math.max(
-            ...segs.map((s) => {
-              const isShort = s.alwaysShort || (s.frac !== undefined && s.frac[i]! < shortInfo!.cutoff);
-              return (isShort ? wShort : 1) * Math.abs(wrap(s.asked[i]! - s.key));
-            }),
-          ),
-        );
-      }
-      byChain.set(cn, d);
-    }
-    out.set(a.name, byChain);
-  }
-  return out;
-}
-
-/** Per set, its distance to the pose on every frame: the largest segment difference over its chains. */
-export function setDistances(map: JointMap, targets: ReadonlyMap<string, readonly number[]>, n: number, shortInfo?: ShortSwitchInfo): Map<string, number[]> {
-  const byChain = chainDistances(map, targets, n, shortInfo);
-  const out = new Map<string, number[]>();
-  for (const a of map.alternates) {
-    const cs = a.chains.map((cn) => byChain.get(a.name)!.get(cn)!);
-    const d: number[] = [];
-    for (let i = 0; i < n; i++) d.push(Math.max(...cs.map((c) => c[i]!)));
-    out.set(a.name, d);
-  }
-  return out;
-}
-
-/** rig-c/pose#355: degrees within which a set's key and drawn angle, or its art turn, read as on the tolerance (pixel keys against drawn numbers). */
-const TURN_EPS = 1e-6;
-
-/**
- * rig-c/pose#355 scope: whether the set shows bone b by its drawing unaided — the bone has no `turn`, and the set is not
- * re-solved after selection (no `place`, `support` or `anchor`, and not an arm set under --raised-by-head). Elsewhere the
- * art is re-aimed on purpose, and a key apart from the drawing is the contract.
- */
-export function unaided(a: AlternateSet, b: string, map: JointMap, raisedByHead: boolean): boolean {
-  if (a.turn[b] !== undefined) return false;
-  if ((a.place ?? null) !== null || a.support !== undefined || a.anchor !== undefined) return false;
-  if (raisedByHead && a.chains.some((cn) => map.chains.find((c) => c.name === cn)?.joints[0]?.endsWith('_shoulder') === true)) return false;
-  return true;
-}
-
-/**
- * rig-c/pose#355: what the retarget refuses about the map's angle sets (no `phase`) against the tolerance, one text each:
- * a bone whose key skeleton's direction and `drawn` angle disagree by more than it. The set is chosen by the key and shown
- * at the drawn angle, so such a key chooses a drawing for a pose the drawing is not of.
- */
-export function keyDrawnProblems(map: JointMap, tolerance: number, raisedByHead = false): string[] {
-  const out: string[] = [];
-  const sg1 = (v: number) => `${v >= 0 ? '+' : '−'}${Math.abs(v).toFixed(2)}°`;
-  for (const a of map.alternates) {
-    // rig-c/pose#360: a bound set is not chosen by its key; its drawing is its own.
-    if (a.phase !== undefined || a.bind !== undefined) continue;
-    for (const cn of a.chains) {
-      const c = map.chains.find((x) => x.name === cn)!;
-      c.bones.forEach((b, k) => {
-        const drawn = a.drawn[b];
-        const p0 = a.pose[c.joints[k]!];
-        const p1 = a.pose[c.joints[k + 1]!];
-        if (drawn === undefined || p0 === undefined || p1 === undefined || !unaided(a, b, map, raisedByHead)) return;
-        const key = pictureAngle(p0, p1);
-        const d = Math.abs(wrap(key - drawn));
-        if (d > tolerance + TURN_EPS) out.push(`set "${a.name}" bone "${b}": its key skeleton ${c.joints[k]} → ${c.joints[k + 1]} points at ${sg1(key)} and its "drawn" angle is ${sg1(drawn)}, ${d.toFixed(2)}° apart, more than --switch-tolerance ${tolerance}°; the set is chosen by its key and shown at its drawn angle, so it would show this drawing turned that far from its pose — make the key skeleton the drawing's, or correct "drawn"`);
-      });
-    }
-  }
-  return out;
-}
 
 /**
  * rig-c/pose#355: whether an angle set's art may show on frame i: every bone it draws within the tolerance of its drawn
@@ -373,62 +133,6 @@ export function artShows(a: AlternateSet, targets: ReadonlyMap<string, readonly 
     if (Math.abs(t) > tolerance + TURN_EPS) return false;
   }
   return true;
-}
-
-const r6 = (v: number) => Math.round(v * 1e6) / 1e6;
-const r3 = (v: number) => {
-  const r = Math.round(v * 1000) / 1000;
-  return Object.is(r, -0) ? 0 : r;
-};
-
-/** What a set switches: its slots shown or hidden, and the bones it offsets — each a value that has one track. */
-function touches(a: AlternateSet): string[] {
-  return [...Object.keys(a.slots), ...a.hides].map((s) => `slot:${s}`).concat(Object.keys(a.offsets).map((b) => `bone:${b}`));
-}
-
-/**
- * rig-c/pose#286: what the retarget refuses about the map's phase sets, one text each. A group of competing sets (a
- * common slot or offset bone, transitively) that holds a phase set must hold only phase sets, and at most one of each
- * side: the hand-over decides which of them shows, and nothing would decide between two of one side, or between a phase
- * set and an angle set over the frames they share.
- */
-export function phaseGroupProblems(sets: readonly AlternateSet[]): string[] {
-  const out: string[] = [];
-  // rig-c/pose#360: the groups are formed without the bound sets, as the selection forms them.
-  for (const group of competing(sets.filter((a) => a.bind === undefined))) {
-    const phased = group.filter((a) => a.phase !== undefined);
-    if (phased.length === 0) continue;
-    // rig-c/pose#360: a bound set takes its frames outright, over a phase set too; it is no angle set to decide against.
-    const angle = group.filter((a) => a.phase === undefined && a.bind === undefined);
-    const named = (xs: readonly AlternateSet[]) => xs.map((a) => `"${a.name}"`).join(', ');
-    if (angle.length > 0) out.push(`set(s) ${named(phased)} declare "phase" and compete with set(s) ${named(angle)}, which declare none (they switch a common slot or offset bone); a phase set shows on its supporting foot's spans and an angle set on its distance, and nothing decides between them — give every set of the group a "phase", or none`);
-    for (const step of Object.keys(PHASE_SIDE) as Phase[]) {
-      const same = phased.filter((a) => a.phase === step);
-      if (same.length > 1) out.push(`set(s) ${named(same)} all declare "phase": "${step}" and compete (they switch a common slot or offset bone); one drawing shows per support span — keep one "${step}" set per group`);
-    }
-  }
-  return out;
-}
-
-/** Groups of sets that switch a common slot or offset a common bone, transitively; each in map order. */
-function competing(sets: readonly AlternateSet[]): AlternateSet[][] {
-  const parent = sets.map((_, i) => i);
-  const find = (i: number): number => (parent[i] === i ? i : (parent[i] = find(parent[i]!)));
-  const owner = new Map<string, number>();
-  sets.forEach((a, i) => {
-    for (const s of touches(a)) {
-      const j = owner.get(s);
-      if (j === undefined) owner.set(s, i);
-      else parent[find(i)] = find(j);
-    }
-  });
-  const groups = new Map<number, AlternateSet[]>();
-  sets.forEach((a, i) => {
-    const g = find(i);
-    if (!groups.has(g)) groups.set(g, []);
-    groups.get(g)!.push(a);
-  });
-  return [...groups.values()];
 }
 
 /**
@@ -493,120 +197,6 @@ function groupLayering(group: readonly AlternateSet[], map: JointMap, slots: Rig
     return setupSlots.every((s) => a.hides.includes(s)) && Math.max(...setSlots.map((s) => rank.get(s)!)) < Math.min(...refSetup.map((s) => rank.get(s)!));
   };
   return { torsoSlot, torsoRank, touched, isBehind, isFront, isChainBehindBase, baseInFront, slotChain };
-}
-
-/**
- * Per frame, the largest |angular speed| over the given bones' target world
- * angles, degrees per frame: a central difference, one-sided on the first and
- * the last frame.
- */
-export function speeds(bones: readonly string[], targets: ReadonlyMap<string, readonly number[]>, n: number): number[] {
-  const out: number[] = [];
-  for (let k = 0; k < n; k++) {
-    const lo = Math.max(0, k - 1);
-    const hi = Math.min(n - 1, k + 1);
-    let v = 0;
-    if (hi > lo) for (const b of bones) v = Math.max(v, Math.abs(wrap(targets.get(b)![hi]! - targets.get(b)![lo]!)) / (hi - lo));
-    out.push(v);
-  }
-  return out;
-}
-
-/** A moved boundary may newly show a set only on frames within this many times the tolerance of its key skeleton (#31). */
-export const MOVE_BOUND = 2;
-
-/**
- * Move each boundary of one group's segments to the fastest frame of its
- * window (`switchAt: 'peak'`), in time order, each clipped against its
- * neighbours as they stand; `vals[s]` is what segment s shows (null: the base
- * art) and `pos[m]` the frame boundary m shows on, between segments m and m+1.
- * A candidate frame qualifies only if every frame the move newly shows a set
- * on is within `MOVE_BOUND` × the tolerance of it; none qualifying, the
- * boundary stays. Returns one `Move` per boundary.
- */
-function moveBoundaries(vals: ReadonlyArray<AlternateSet | null>, pos: readonly number[], map: JointMap, targets: ReadonlyMap<string, readonly number[]>, distances: ReadonlyMap<string, readonly number[]>, times: readonly number[], duration: number, opts: SwitchOptions, art?: ReadonlyMap<string, readonly boolean[]>): Move[] {
-  const n = times.length;
-  const at = [...pos];
-  const end = (b: number) => (b < n ? times[b]! : duration);
-  const len = (a: number, b: number) => end(b) - times[a]!;
-  /** What a segment must keep: the minimum span for a set's, and for a gap between two spans of one set (the bridging); never less than it had. */
-  const need = (s: number, had: number): number => {
-    const v = vals[s];
-    const kept = v !== null || (s > 0 && s + 1 < vals.length && vals[s - 1] !== null && vals[s - 1] === vals[s + 1]);
-    return kept ? Math.min(opts.switchMin, had) : 0;
-  };
-  const allowed = (a: AlternateSet | null, k: number) => a === null || a.frames === null || a.frames.some(([f, l]) => k >= f && k <= l);
-  const bonesOf = (a: AlternateSet | null): string[] => (a === null ? [] : a.chains.flatMap((cn) => map.chains.find((c) => c.name === cn)!.bones));
-  const moves: Move[] = [];
-  for (let m = 0; m < at.length; m++) {
-    const b = at[m]!;
-    const prev = m === 0 ? 0 : at[m - 1]!;
-    const next = m + 1 < at.length ? at[m + 1]! : n;
-    const leaving = vals[m] ?? null;
-    const arriving = vals[m + 1] ?? null;
-    const needPrev = need(m, len(prev, b));
-    const needNext = need(m + 1, len(b, next));
-    // The pose's times are read to the microsecond, so a frame exactly half a minimum span away may read a hair past it.
-    const half = opts.switchMin / 2 + 1e-6;
-    // Earlier: frames b' … b−1 show the arriving segment.
-    // rig-c/pose#360: a boundary of a bound set's span stays on its bound frame.
-    const pinned = leaving?.bind !== undefined || arriving?.bind !== undefined;
-    let lo = b;
-    while (!pinned && lo - 1 > prev && times[b]! - times[lo - 1]! <= half && len(prev, lo - 1) >= needPrev - 1e-9 && allowed(arriving, lo - 1)) lo--;
-    // Later: frames b … b'−1 show the leaving one.
-    let hi = b;
-    while (!pinned && hi + 1 < next && times[hi + 1]! - times[b]! <= half && len(hi + 1, next) >= needNext - 1e-9 && allowed(leaving, hi)) hi++;
-    const sp = speeds([...new Set([...bonesOf(leaving), ...bonesOf(arriving)])], targets, n);
-    // A frame qualifies only if the set it newly shows is within twice the tolerance of its key skeleton on every
-    // frame it newly shows it on (round 1 on the dancer: speed alone showed a set up to 135° from its pose).
-    const near = (a: AlternateSet | null, from: number, to: number): boolean => {
-      if (a === null) return true;
-      const d = distances.get(a.name)!;
-      const shows = art?.get(a.name);
-      for (let k = from; k < to; k++) if (d[k]! > MOVE_BOUND * opts.switchTolerance || shows?.[k] === false) return false;
-      return true;
-    };
-    const qualifies = (k: number) => (k < b ? near(arriving, k, b) : near(leaving, b, k));
-    let best = b;
-    if (opts.switchAt === 'peak' && !pinned) {
-      for (let k = lo; k <= hi; k++) {
-        if (!qualifies(k)) continue;
-        const d = sp[k]! - sp[best]!;
-        if (d > 1e-9 || (Math.abs(d) <= 1e-9 && (Math.abs(k - b) < Math.abs(best - b) || (Math.abs(k - b) === Math.abs(best - b) && k < best)))) best = k;
-      }
-    }
-    at[m] = best;
-    moves.push({ frame: [b, best], frames: best - b, seconds: r6(times[best]! - times[b]!), window: [lo, hi], speed: { old: r3(sp[b]!), new: r3(sp[best]!) } });
-  }
-  return moves;
-}
-
-/**
- * The key time for a stepped change that shows on frame i: half a frame before it, 0 on the first frame. A key
- * exactly on a frame time is a tie the render breaks either way (its track time is a running sum of 1/fps, key
- * times are held as float32, and a key applies when its time ≤ the track time), so about half such keys land a
- * frame late (rig-c/pose#325); the midpoint sits half a frame from both ties. Every discrete key pose writes goes
- * through it: the attachment and offset keys here, the draw-order keys in `draworder.ts`, and the face and body yaw
- * sets' attachment keys in `retarget.ts` (rig-c/pose#334).
- */
-export const keyAtFrame = (times: readonly number[], i: number): number => (i === 0 ? 0 : r6((times[i - 1]! + times[i]!) / 2));
-
-function keyHandOffset(a: AlternateSet, map: JointMap, cn: string): [number, number] | null {
-  const c = map.chains.find((x) => x.name === cn);
-  if (c === undefined || c.joints.length < 2) return null;
-  const sh = a.pose[c.joints[0]!];
-  const wr = a.pose[c.joints[c.joints.length - 1]!];
-  if (sh === undefined || wr === undefined) return null;
-  const rs = a.pose.r_shoulder;
-  const ls = a.pose.l_shoulder;
-  const scale = rs !== undefined && ls !== undefined
-    ? Math.hypot(ls[0] - rs[0], ls[1] - rs[1])
-    : c.joints.slice(0, -1).reduce((s, j, k) => {
-        const p0 = a.pose[j];
-        const p1 = a.pose[c.joints[k + 1]!];
-        return p0 !== undefined && p1 !== undefined ? s + Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) : s;
-      }, 0);
-  return scale > 1e-6 ? [(wr[0] - sh[0]) / scale, (wr[1] - sh[1]) / scale] : null;
 }
 
 /**
@@ -1316,130 +906,13 @@ export function selectSwitches(map: JointMap, targets: ReadonlyMap<string, reado
   return { switches, runs, slotTracks, offsetTracks, shown, distances, chainHolds, ...(slotSets === undefined ? {} : { slotSets }) };
 }
 
-/** Per chain, the frames on which a switch of a set depicting it shows: its art was painted for that pose. */
-export function coveredChains(switches: readonly Switch[], n: number, chainHolds?: ReadonlyArray<{ set: string; chain: string; frames: [number, number] }>): Map<string, boolean[]> {
-  const out = new Map<string, boolean[]>();
-  const held = new Set((chainHolds ?? []).map((h) => `${h.set}:${h.chain}`));
-  for (const sw of switches) {
-    for (const c of sw.chains) {
-      if (held.has(`${sw.set}:${c}`)) continue;
-      if (!out.has(c)) out.set(c, Array.from({ length: n }, () => false));
-      const row = out.get(c)!;
-      for (let i = sw.frames[0]; i <= sw.frames[1]; i++) row[i] = true;
-    }
-  }
-  for (const h of chainHolds ?? []) {
-    if (!out.has(h.chain)) out.set(h.chain, Array.from({ length: n }, () => false));
-    const row = out.get(h.chain)!;
-    for (let i = h.frames[0]; i <= h.frames[1]; i++) row[i] = true;
-  }
-  return out;
-}
-
-/**
- * Degrees past a range that do not count: the writer rounds a rotate key to
- * 0.001°, and the rest angles come from rig-c's float32 model (≈ 1e-5° here),
- * so a key the pose puts exactly on a limit can read a hair past it.
- */
-export const RANGE_SLACK = 0.001;
-
-/** How far a value is past [min, max], degrees; 0 inside. */
-export const overflow = (v: number, [min, max]: readonly [number, number]): number => (v > max ? v - max : v < min ? min - v : 0);
-
-/**
- * The art turn of each switch, in place (`artTurn`), and the art-range demand:
- * inside a span, per bone with a `drawn` angle in the set and limits — the
- * set's `turn` for it, else its chain's `range` — every frame whose signed art
- * turn wrap(target − drawn) falls outside them, in runs merged across a gap of
- * `gap` frames. Measured on the targets as the pose asks them, before
- * `clampArt` holds the set's `turn` limits.
- */
-export function measureArt(switches: Switch[], map: JointMap, targets: ReadonlyMap<string, readonly number[]>, endOf: (i: number) => number, times: readonly number[], gap: number): ArtRange[] {
-  const out: ArtRange[] = [];
-  for (const sw of switches) {
-    const set = map.alternates.find((a) => a.name === sw.set)!;
-    for (const [bone, drawn] of Object.entries(set.drawn)) {
-      const target = targets.get(bone)!;
-      const turns: number[] = [];
-      for (let i = sw.frames[0]; i <= sw.frames[1]; i++) turns.push(wrap(target[i]! - drawn));
-      const abs = turns.map(Math.abs);
-      sw.artTurn[bone] = { max: r3(Math.max(...abs)), median: r3(median(abs)) };
-      const chain = map.chains.find((c) => c.bones.includes(bone))!;
-      const limits = set.turn[bone] ?? chain.range[bone];
-      if (limits === undefined) continue;
-      const flag = turns.map((t) => overflow(t, limits) > RANGE_SLACK);
-      for (const [a, b] of runsOf(flag, gap)) {
-        let worst = a;
-        for (let k = a; k <= b; k++) if (overflow(turns[k]!, limits) > overflow(turns[worst]!, limits)) worst = k;
-        const first = sw.frames[0] + a;
-        const last = sw.frames[0] + b;
-        out.push({ set: sw.set, chain: chain.name, bone, frames: [first, last], seconds: r6(endOf(last) - times[first]!), maxOverflow: r3(overflow(turns[worst]!, limits)), turn: r3(turns[worst]!), limits, clamped: bone in set.turn });
-      }
-    }
-  }
-  return out;
-}
-
-/** The frame nearest a time: the one whose half-frame-either-side window holds it, as the switch keys are placed. */
-function nearestFrame(times: readonly number[], t: number): number {
-  let lo = 0;
-  let hi = times.length - 1;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (times[mid + 1]! <= t) lo = mid + 1;
-    else if (times[mid]! >= t) hi = mid;
-    else return t - times[mid]! < times[mid + 1]! - t ? mid : mid + 1;
-  }
-  return lo;
-}
-
-/**
- * The folds no switch covers: every fold time on which the slot still shows
- * the folding attachment. A fold of a slot's base mesh while a set (or
- * nothing) shows there is covered; a fold of the set's own mesh while it
- * shows is not.
- */
-export function uncoveredFolds(meshes: readonly MeshFolds[], shown: ReadonlyMap<string, ReadonlyArray<string | null>>, times: readonly number[], slots: RigSlots, chainsOf: (slot: string, attachment: string) => string[]): Uncovered[] {
-  const out: Uncovered[] = [];
-  for (const m of meshes) {
-    const row = shown.get(m.slot);
-    const left = m.times.filter((t) => (row === undefined ? slots.get(m.slot)?.setup ?? null : row[nearestFrame(times, t)]) === m.attachment);
-    if (left.length > 0) out.push({ slot: m.slot, attachment: m.attachment, chains: chainsOf(m.slot, m.attachment), times: left });
-  }
-  return out;
-}
-
-/**
- * The map's chains that move a set of bones: for each bone, the chain owning
- * it or its nearest mapped ancestor, keeping only the deepest (a chain another
- * listed chain hangs from is dropped — the arm, not the trunk it hangs from).
- */
-export function chainsMoving(bones: readonly string[], rest: Rest, map: JointMap): string[] {
-  const owner = new Map<string, string>();
-  for (const c of map.chains) for (const b of c.bones) owner.set(b, c.name);
-  const found = new Set<string>();
-  for (const bone of bones) {
-    for (let b: string | null = bone; b !== null; b = rest.get(b)?.parent ?? null) {
-      const c = owner.get(b);
-      if (c !== undefined) {
-        found.add(c);
-        break;
-      }
-    }
-  }
-  const chainOf = (name: string) => map.chains.find((c) => c.name === name)!;
-  return map.chains
-    .map((c) => c.name)
-    .filter((x) => found.has(x))
-    .filter((x) => ![...found].some((y) => y !== x && chainOf(x).bones.some((b) => descends(rest, chainOf(y).bones[0]!, b))));
-}
-
 /**
  * The art-range clamp eases in and out at a span's edges over at least
  * `ART_EASE_FRAMES` frames, or enough frames to keep the clamp's step at the
  * boundary within `ART_EASE_STEP` degrees per frame (#110).
  */
 export const ART_EASE_FRAMES = 3;
+
 export const ART_EASE_STEP = 3;
 
 /**

@@ -57,141 +57,38 @@
  * the hip's x drift from the first frame to the last is spread back over the
  * frames (`closeLoop`), so the loop carries no net travel.
  */
-import type { Chain, JointMap, Rest } from './map.ts';
-import type { ContactKeysReading } from './contacts.ts';
-import { Problems, Refusal } from './problems.ts';
+import type { Rest, Chain } from './map.ts';
+import type { Posing, PathPose } from './legs-matrix.ts';
+import { restMatrix, mul, rot, scaleX, determinant, inv, apply, poseNoScale, DEG } from './legs-matrix.ts';
+import type {
+  Pt, M2, LegScale, ClampedScaleRun, Side, Feet, Lowered, Step, SpeedSignal, Contact,
+  SupportSignal, Floor, BlendFrame, Closure, StanceLower, SupportScaleRun, StancePosed,
+  Stance, StanceState, StanceRun, StanceOver,
+} from './legs-model.ts';
+import {
+  percentile, STRAIGHT_PERCENTILE, SIDES, JUMP_RISE, STILL_FRAMES, STILL_SPEED, JUMP_FRAMES,
+  STEP_SPEED, PLANT_SWITCH, PLANT_SWITCH_SECONDS, DEPTH_BAND, PLANT_BLEND, STANCE_BOUNDS,
+} from './legs-model.ts';
+import { runs, rollingFloor, rangeOf, hipStepOf } from './legs-floor.ts';
+import { Problems } from './problems.ts';
+import { lowerOf, rangeUsed } from './legs-blend.ts';
 
-type Pt = [number, number];
-/** A world 2×2: columns (a, c) — the x axis — and (b, d) — the y axis. */
-export type M2 = [number, number, number, number];
-
-const DEG = 180 / Math.PI;
-
-/** A change of support needs the other ankle this many leg lengths lower … */
-export const PLANT_SWITCH = 0.02;
-/** … for at least this long, in seconds (first frame's time to the end of the last, as END-ON times a run). */
-export const PLANT_SWITCH_SECONDS = 0.1;
-/** A change of support (and a landing) blends the hip over this many frames. */
-export const PLANT_BLEND = 3;
-/** Both ankles and mid_hip more than this many leg lengths above their rolling floors: a jump. */
-export const JUMP_RISE = 0.05;
-/** A rolling floor: this percentile of the picture y around the frame. */
-export const FLOOR_PERCENTILE = 0.95;
-/** A segment's straight length: this percentile of its picture length over the sequence. */
-export const STRAIGHT_PERCENTILE = 0.95;
-
-export type Side = 'r' | 'l';
-export const SIDES: readonly Side[] = ['r', 'l'];
-
-/** A segment of one side's hip, knee and ankle. */
-export function isLegSegment(a: string, b: string): boolean {
-  const side = (x: string) => (x.startsWith('r_') ? 'r' : x.startsWith('l_') ? 'l' : null);
-  if (a === b || side(a) === null || side(a) !== side(b)) return false;
-  const LEG = ['hip', 'knee', 'ankle'];
-  return LEG.includes(a.slice(2)) && LEG.includes(b.slice(2));
-}
-
-/** Linear-interpolated percentile (numpy's default) of the finite values. */
-export function percentile(xs: readonly number[], q: number): number {
-  const s = xs.filter((x) => Number.isFinite(x)).sort((a, b) => a - b);
-  if (s.length === 0) return NaN;
-  const pos = q * (s.length - 1);
-  const lo = Math.floor(pos);
-  const hi = Math.min(s.length - 1, lo + 1);
-  return s[lo]! + (s[hi]! - s[lo]!) * (pos - lo);
-}
-
-export interface Leg {
-  side: Side;
-  chain: Chain;
-  /** The chain's last bone: its x axis ends at the ankle (`<bone>:tip`). */
-  ankleBone: string;
-}
-
-/**
- * Each side's leg: the (non-reach) chain whose last joint is that side's
- * ankle. Every refusal names what it found.
- */
-export function legsOf(map: JointMap, why: string): { legs: Record<Side, Leg> } | { problems: string[] } {
-  const problems: string[] = [];
-  const legs: Partial<Record<Side, Leg>> = {};
-  for (const side of SIDES) {
-    const ankle = `${side}_ankle`;
-    const found = map.chains.filter((c) => !c.reach && c.joints[c.joints.length - 1] === ankle);
-    if (found.length !== 1) {
-      problems.push(`${why} needs one chain ending at "${ankle}" (its last bone's x axis ends at the ankle); the map has ${found.length === 0 ? 'none' : found.map((c) => `"${c.name}"`).join(', ')}`);
-      continue;
-    }
-    const chain = found[0]!;
-    const k = chain.bones.length - 1;
-    if (chain.aim[k] !== 'x') problems.push(`${why}: chain "${chain.name}" ends at "${ankle}" with bone "${chain.bones[k]}" aimed ${JSON.stringify(chain.aim[k])}; the ankle is read as that bone's tip, so it must be aimed along its own x axis ("x")`);
-    legs[side] = { side, chain, ankleBone: chain.bones[k]! };
-  }
-  return problems.length > 0 ? { problems } : { legs: legs as Record<Side, Leg> };
-}
-
-// --- 2×2 -------------------------------------------------------------------
-
-const mul = (p: M2, q: M2): M2 => [p[0] * q[0] + p[1] * q[2], p[0] * q[1] + p[1] * q[3], p[2] * q[0] + p[3] * q[2], p[2] * q[1] + p[3] * q[3]];
-const determinant = (m: M2): number => m[0] * m[3] - m[1] * m[2];
-const inv = (m: M2): M2 => {
-  const det = determinant(m);
-  return [m[3] / det, -m[1] / det, -m[2] / det, m[0] / det];
-};
-const apply = (m: M2, v: Pt): Pt => [m[0] * v[0] + m[1] * v[1], m[2] * v[0] + m[3] * v[1]];
-const rot = (deg: number): M2 => {
-  const r = deg / DEG;
-  return [Math.cos(r), -Math.sin(r), Math.sin(r), Math.cos(r)];
-};
-const scaleX = (s: number): M2 => [s, 0, 0, 1];
-export const restMatrix = (rest: Rest, bone: string): M2 => {
-  const b = rest.get(bone)!;
-  return [b.a, b.b, b.c, b.d];
-};
-
-/**
- * How one mapped bone is posed on a frame: its world turn from setup (the
- * target less the rest angle), its target (the world angle of its aim), whether
- * its aim is its own x axis, and the scale asked of its x axis (1: none).
- */
-export interface Posing {
-  turn: number;
-  target: number;
-  aimX: boolean;
-}
-
-export interface PathPose {
-  /** Each bone's posed origin, relative to the first bone's origin. */
-  origin: Map<string, Pt>;
-  /** Each bone's posed world 2×2. */
-  m: Map<string, M2>;
-  /** For a mapped bone under a scaled bone: the rotate key (degrees, wrapped) and the scalex key that land it. */
-  solved: Map<string, { rotate: number; scale: number }>;
-}
-
-/**
- * World 2×2 of a `noScale` or `noScaleOrReflection` bone under `Wp` at rotate
- * key `k` (degrees) and scalex key `sk` (rig-c/pose#153), matching rig-c's
- * `modeMatrix` (`rigc/src/core/world.ts`): the bone's local x direction is
- * rotated by `k`, carried through `Wp` and normalised to unit length before its
- * setup local frame (`F0`) and `sk` are applied.
- */
-export function poseNoScale(Wp: M2, Wp0: M2, W0: M2, inherit: 'noScale' | 'noScaleOrReflection', k: number, sk: number): M2 {
-  const L0 = mul(inv(Wp0), W0);
-  const l0: Pt = [L0[0], L0[2]];
-  const len0 = Math.hypot(W0[0], W0[2]);
-  const u0: Pt = [W0[0] / len0, W0[2] / len0];
-  const flip0 = inherit === 'noScale' && Wp0[0] * Wp0[3] - Wp0[1] * Wp0[2] < 0 ? -1 : 1;
-  const turned0: M2 = [u0[0], -u0[1] * flip0, u0[1], u0[0] * flip0];
-  const F0 = mul(inv(turned0), W0);
-  const u = apply(Wp, apply(rot(k), l0));
-  const invLen = 1 / Math.sqrt(u[0] * u[0] + u[1] * u[1]);
-  const ux = u[0] * invLen;
-  const uy = u[1] * invLen;
-  const flip = inherit === 'noScale' && Wp[0] * Wp[3] - Wp[1] * Wp[2] < 0 ? -1 : 1;
-  const turned: M2 = [ux, -uy * flip, uy, ux * flip];
-  return mul(mul(turned, F0), scaleX(sk));
-}
+export type {
+  M2, Side, Leg, SupportScaleRun, ClampedScaleRun, LegScale, LegSegmentRatio, AnkleShift,
+  FreeAnkleShift, Step, Feet, Lowered, Contact, SpeedSignal, SupportSignal, FloorShift,
+  Floor, Closure, BlendFrame, StanceLower, StanceState, StanceRun, StanceOver, Stance,
+  StancePosed,
+} from './legs-model.ts';
+export {
+  PLANT_SWITCH, PLANT_SWITCH_SECONDS, PLANT_BLEND, JUMP_RISE, FLOOR_PERCENTILE,
+  STRAIGHT_PERCENTILE, SIDES, isLegSegment, percentile, legsOf, JUMP_POINTS, JUMP_FRAMES,
+  FLOOR_SECONDS, STEP_SPEED, STILL_SPEED, STILL_FRAMES, DEPTH_BAND, STANCE_BOUNDS,
+} from './legs-model.ts';
+export type { Posing, PathPose } from './legs-matrix.ts';
+export { restMatrix, poseNoScale, tipOf, pathFrom, rootOf } from './legs-matrix.ts';
+export { freeAnkleShiftOf, shiftOver, rollingFloor } from './legs-floor.ts';
+export type { BlendRun, BlendHold } from './legs-blend.ts';
+export { unshortenStanceShin, BLEND_HOLD_WITHIN, holdSupportingFloor, holdBlend } from './legs-blend.ts';
 
 /**
  * Pose a path of bones, parents first, the first the path's top (its origin is
@@ -267,102 +164,6 @@ export function posePath(rest: Rest, path: readonly string[], posing: (b: string
   return { origin, m, solved };
 }
 
-/** Where `bone`'s x axis ends on a posed path: its origin plus its world x column times its length. */
-export function tipOf(rest: Rest, pose: PathPose, bone: string): Pt {
-  const o = pose.origin.get(bone)!;
-  const w = pose.m.get(bone)!;
-  const len = rest.get(bone)!.length;
-  const tip: Pt = [o[0] + w[0] * len, o[1] + w[2] * len];
-  if (!tip.every(Number.isFinite)) throw new Refusal([{ code: 'LEGS_MAP', text: `bone "${bone}" has tip [${tip}] at length ${len}; the leg path needs finite tip coordinates` }]);
-  return tip;
-}
-
-/** The bones from `top` down to each of `ends` (inclusive), parents first; null when an end does not descend from top. */
-export function pathFrom(rest: Rest, top: string, ends: readonly string[]): string[] | null {
-  const set = new Set<string>([top]);
-  for (const e of ends) {
-    const up: string[] = [];
-    let b: string | null = e;
-    while (b !== null && b !== top) {
-      up.push(b);
-      b = rest.get(b)!.parent;
-    }
-    if (b === null) return null;
-    for (const x of up) set.add(x);
-  }
-  const depth = (b: string): number => {
-    let d = 0;
-    for (let a = rest.get(b)!.parent; a !== null; a = rest.get(a)!.parent) d++;
-    return d;
-  };
-  return [...set].sort((x, y) => depth(x) - depth(y) || (x < y ? -1 : x > y ? 1 : 0));
-}
-
-/** The root of `b`'s ancestry. */
-export function rootOf(rest: Rest, b: string): string {
-  let x = b;
-  for (let p = rest.get(x)!.parent; p !== null; p = rest.get(x)!.parent) x = p;
-  return x;
-}
-
-// --- leg scale -------------------------------------------------------------
-
-export interface SupportScaleRun {
-  side: Side;
-  frames: [number, number];
-  /** The lowest and highest scale asked on the run's frames. */
-  asked: { min: number; max: number };
-  /** The lowest and highest scale keyed on the run's frames (clamped at `bound` when `asked` went under #95's bound). */
-  used: { min: number; max: number };
-  /** Present when `asked` went under #95's bound on any frame of the run: the lowest bound on the run, and the largest hip rise (world units, ≥ 0). */
-  clamped?: { bound: number; hipRise: number };
-}
-
-export interface ClampedScaleRun {
-  frames: [number, number];
-  limit: 'low' | 'high';
-  /** The lowest and highest scale asked (`picture length ÷ straight`) on the clamped run's frames (#225). */
-  asked: { min: number; max: number };
-}
-
-export interface LegScale {
-  chain: string;
-  bone: string;
-  joints: [string, string];
-  /** The straight length: the larger of the two sides' 95th-percentile picture lengths for this segment (#148), weighted by the bone's setup length share when the rig's legs differ at setup (#225), px. */
-  straight: number;
-  /** The picture length over the straight length, before the clamp: lowest, median, highest. */
-  ratio: { min: number; median: number; max: number };
-  /** The range the scale is clamped to. */
-  limits: [number, number];
-  /** Runs of frames clamped at the low and at the high limit. */
-  low: Array<[number, number]>;
-  high: Array<[number, number]>;
-  /** Runs of frames clamped at the low or high limit, with the asked scale range on each run (#225). */
-  clamped?: ClampedScaleRun[];
-  /** The scale keyed on each frame (clamped). */
-  scale: number[];
-  /** The scale the pose asked for on each frame before the clamp floor (`min(ratio, limits[1])`, rig-c/pose#107). */
-  asked: number[];
-  /** The picture's scale on each frame, before either limit: picture length ÷ straight (rig-c/pose#237). */
-  picture: number[];
-  /**
-   * rig-c/pose#237: on the frames this segment was clamped (`scale ≠ picture`)
-   * while its side was free (the other foot supporting, or tracked), what the
-   * clamps on that leg did to the free ankle: its height keyed against its
-   * height with every segment of that side at the picture's scale, the other
-   * leg as keyed on both. Absent with no supports read, or no clamped frame.
-   */
-  free?: FreeAnkleShift;
-  /**
-   * rig-c/pose#133: under `--plant-feet`, runs of supporting frames on this
-   * segment where the asked scale went under `limits[0]` and followed `asked`
-   * down to the bound #95 derives from the leg's own range (`min(limits[0], r(i))`).
-   * Absent when no supporting frame on this segment asked under `limits[0]`.
-   */
-  support?: SupportScaleRun[];
-}
-
 /** One segment's scale per frame: picture length ÷ straight length (the larger of the two sides' 95th percentiles, #148, scaled per leg when setup leg lengths differ, #225), clamped; its asked scale without the clamp floor (#107); and the runs clamped with their asked values (#225). */
 export function legScaleOf(lengths: readonly number[], limits: [number, number], straight = percentile(lengths, STRAIGHT_PERCENTILE)): Omit<LegScale, 'chain' | 'bone' | 'joints'> {
   const ratio = lengths.map((l) => l / straight);
@@ -392,195 +193,6 @@ export function legScaleOf(lengths: readonly number[], limits: [number, number],
     asked,
     picture: ratio,
   };
-}
-
-/** rig-c/pose#237: one mapped leg segment's picture length ÷ its straight length (the one `--leg-scale` scales against), read with or without the flag. */
-export interface LegSegmentRatio {
-  chain: string;
-  bone: string;
-  joints: [string, string];
-  /** px; null where it was not measured (`why`). */
-  straight: number | null;
-  /** Before any clamp: lowest, median, highest; null where it was not measured. */
-  ratio: { min: number; median: number; max: number } | null;
-  why?: string;
-}
-
-/** A free ankle's height moved by the leg-scale clamps (rig-c/pose#237): world units, and in that side's rig leg at setup (thigh origin → ankle). */
-export interface AnkleShift {
-  units: number;
-  legLengths: number;
-}
-
-/** What the clamps on a free leg did to its ankle's height over a set of frames (rig-c/pose#237). */
-export interface FreeAnkleShift {
-  side: Side;
-  /** Runs of the frames counted. */
-  frames: Array<[number, number]>;
-  /** How many frames. */
-  count: number;
-  /** The largest height above the picture's, and the largest below it (both ≥ 0); null where no frame was that way. */
-  above: AnkleShift | null;
-  below: AnkleShift | null;
-}
-
-/**
- * rig-c/pose#237: per side and frame, the free ankle's world y as keyed less
- * its world y with that side's leg segments at the picture's scale — on a frame
- * the side is free (`freeOf`) and at least one of its segments' keyed scale is
- * not the picture's; null on every other frame. `tipY` poses the legs by a
- * scale lookup and returns that side's ankle world y; both poses share every
- * other bone's scale, so the supporting leg cancels.
- */
-export function freeAnkleShiftOf(n: number, legScale: readonly LegScale[], freeOf: (i: number) => Side | null, tipY: (i: number, side: Side, scaleOf: (bone: string) => number | null) => number): Record<Side, Array<number | null>> {
-  const out: Record<Side, Array<number | null>> = { r: new Array<number | null>(n).fill(null), l: new Array<number | null>(n).fill(null) };
-  const sideOf = (ls: LegScale): Side => (ls.joints[0].startsWith('r_') ? 'r' : 'l');
-  const byBone = new Map(legScale.map((ls) => [ls.bone, ls]));
-  for (let i = 0; i < n; i++) {
-    const f = freeOf(i);
-    if (f === null) continue;
-    const own = legScale.filter((ls) => sideOf(ls) === f);
-    if (!own.some((ls) => ls.scale[i] !== ls.picture[i])) continue;
-    const keyed = (b: string): number | null => byBone.get(b)?.scale[i] ?? null;
-    const picture = (b: string): number | null => {
-      const ls = byBone.get(b);
-      if (ls === undefined) return null;
-      return sideOf(ls) === f ? ls.picture[i]! : ls.scale[i]!;
-    };
-    out[f][i] = tipY(i, f, keyed) - tipY(i, f, picture);
-  }
-  return out;
-}
-
-/** The frames of `frames` with a shift on `side`, as a `FreeAnkleShift` in that side's rig leg `leg` (world units); null when none has one. */
-export function shiftOver(side: Side, frames: readonly number[], shift: Record<Side, ReadonlyArray<number | null>>, leg: number): FreeAnkleShift | null {
-  const hit = frames.filter((i) => shift[side][i] !== null && shift[side][i] !== undefined);
-  if (hit.length === 0) return null;
-  const vs = hit.map((i) => shift[side][i]!);
-  const up = Math.max(0, ...vs);
-  const down = Math.max(0, ...vs.map((v) => -v));
-  const of = (u: number): AnkleShift => {
-    const legLengths = u / leg;
-    if (!(leg > 0) || !Number.isFinite(leg) || !Number.isFinite(legLengths)) {
-      throw new Refusal([{ code: 'LEGS_MAP', text: `side "${side}" has a ${u}-unit ankle shift and a setup hip-to-ankle length of ${leg}; the shift needs a finite ratio to a positive setup length` }]);
-    }
-    return { units: u, legLengths };
-  };
-  return { side, frames: runsOf(hit), count: hit.length, above: vs.some((v) => v > 0) ? of(up) : null, below: vs.some((v) => v < 0) ? of(down) : null };
-}
-
-/** Consecutive runs of a sorted list of frames. */
-function runsOf(xs: readonly number[]): Array<[number, number]> {
-  const out: Array<[number, number]> = [];
-  for (const x of xs) {
-    const last = out[out.length - 1];
-    if (last !== undefined && last[1] === x - 1) last[1] = x;
-    else out.push([x, x]);
-  }
-  return out;
-}
-
-function runs(flags: readonly boolean[]): Array<[number, number]> {
-  const out: Array<[number, number]> = [];
-  for (let i = 0; i < flags.length; i++) {
-    if (!flags[i]) continue;
-    let j = i;
-    while (j + 1 < flags.length && flags[j + 1]) j++;
-    out.push([i, j]);
-    i = j;
-  }
-  return out;
-}
-
-// --- supports, jumps and steps ---------------------------------------------
-
-/** The points a jump reads, each above its rolling floor by more than `JUMP_RISE` leg lengths. */
-export const JUMP_POINTS = ['r_ankle', 'l_ankle', 'mid_hip'] as const;
-/** A jump lasts at least this many frames. */
-export const JUMP_FRAMES = 2;
-/** A rolling floor: `FLOOR_PERCENTILE` of the picture y over ± this many seconds around the frame. */
-export const FLOOR_SECONDS = 1.0;
-/** A supporting ankle moving more than this many leg lengths a frame is stepping: its plant is released. */
-export const STEP_SPEED = 0.03;
-/** A released ankle re-plants once it moves less than this many leg lengths a frame … */
-export const STILL_SPEED = 0.01;
-/** … for this many frames. */
-export const STILL_FRAMES = 2;
-
-export interface Step {
-  side: Side;
-  /** First frame the ankle moved past `STEP_SPEED`, and the last frame before it re-planted (or the last frame). */
-  frames: [number, number];
-  /** The frame it re-planted on (still for `STILL_FRAMES`), or null if it never did. */
-  replant: number | null;
-  /** The side that took support when it released, or null: the hip followed the pose's travel. */
-  to: Side | null;
-}
-
-export interface Feet {
-  /** Each side's median picture length hip → ankle, px; the unit of every threshold below (mid_hip: their mean). */
-  legLength: Record<Side, number>;
-  /** Per frame: the side that supports, or null (a jump, or a step with no other foot planted). */
-  support: Array<Side | null>;
-  /** Runs of one supporting side: [first, last] frames and the side. */
-  supports: Array<{ side: Side; frames: [number, number] }>;
-  /** Runs of jump frames. */
-  jumps: Array<[number, number]>;
-  /** Every release of a supporting foot by a step. */
-  steps: Step[];
-  /** The frames a change of support (or a landing, or a re-plant) was keyed on: the blend starts there. */
-  changes: Array<{ frame: number; from: Side | null; to: Side }>;
-  /**
-   * rig-c/pose#113, read from the lower ankle: each run of frames whose
-   * supporting side differs from the reading before #113 (`was`, `now`; null:
-   * no foot is planted). Absent where the rule does not apply (in place, or
-   * without `lowerAnkle`).
-   */
-  lowered?: Lowered[];
-  /**
-   * rig-c/pose#119: runs of frames after a jump or a release where no foot is
-   * planted because the only foot free under #113 is the higher one, and the
-   * lower foot supports as a tracked foot (its x follows its own scaled ankle
-   * track, its y sits on #85's floor) until a foot plants. Absent where the
-   * rule does not apply.
-   */
-  tracked?: Array<{ side: Side; frames: [number, number] }>;
-  /**
-   * rig-c/pose#280: the second support signal (the ankle's vertical speed), how
-   * often it contradicts ankle height, and which one decided each frame. Set by
-   * `supportsOf` on every reading.
-   */
-  signal?: SupportSignal;
-  /**
-   * rig-c/pose#303: what `--contact-keys` did — the keys, the frames they cover,
-   * the support without them and the runs they changed. Set by `contactKeysOf`,
-   * applied last; absent without the flag.
-   */
-  contactKeys?: ContactKeysReading;
-}
-
-/** A run of frames whose support the lower-ankle rule (rig-c/pose#113) reads differently from the reading before it. */
-export interface Lowered {
-  frames: [number, number];
-  was: Side | null;
-  now: Side | null;
-  /**
-   * Why no foot supports, where `now` is null: `released` — the supporting foot
-   * was released on the run's first frame because the other ankle had been lower
-   * past the margin for `PLANT_SWITCH_SECONDS` and could not take support
-   * (released by a step, or moving); `higher` — the only foot free to take
-   * support was the higher one.
-   */
-  cause?: 'released' | 'higher';
-}
-
-/** Each frame's rolling floor of a picture-y series: its `FLOOR_PERCENTILE` over the frames within ± `FLOOR_SECONDS`. */
-export function rollingFloor(ys: readonly number[], times: readonly number[]): number[] {
-  return ys.map((_, i) => {
-    const w: number[] = [];
-    for (let j = 0; j < ys.length; j++) if (Math.abs(times[j]! - times[i]!) <= FLOOR_SECONDS + 1e-9) w.push(ys[j]!);
-    return percentile(w, FLOOR_PERCENTILE);
-  });
 }
 
 /**
@@ -785,22 +397,6 @@ function readSupports(ankle: Record<Side, readonly Pt[]>, hip: Record<Side, read
   return { feet: { legLength, support, supports, jumps, steps, changes, ...(tracked.length > 0 ? { tracked } : {}) }, released };
 }
 
-// --- the second signal: the ankle's vertical speed against the ground (rig-c/pose#280) ---
-
-/** A foot's contact on one frame, read from the ankles' vertical speed: one side, both, or neither (null). */
-export type Contact = Side | 'both' | null;
-
-export interface SpeedSignal {
-  /** Each side's ground speed: the median of its ankle's vertical step (picture px a frame, y down) over the frames outside every jump. */
-  ground: Record<Side, number>;
-  /** Per frame: the feet that move with the ground, on the step into the frame or the step out of it, and are not `DEPTH_BAND` or more above the other (null on a jump frame or where neither does). */
-  contact: Contact[];
-  /** The frames the two signals contradict: the lower ankle (by ≥ `PLANT_SWITCH` leg lengths) leaves the ground's speed while the higher moves with it. */
-  contradict: number[];
-  /** The frames both signals read: outside every jump. */
-  read: number;
-}
-
 /**
  * The ankle's vertical speed as a support signal (rig-c/pose#280). A planted
  * foot moves with the ground: still under a fixed camera, or sliding at the
@@ -858,21 +454,6 @@ export function speedSignalOf(ankle: Record<Side, readonly Pt[]>, feet: Pick<Fee
 }
 
 /**
- * rig-c/pose#369: the most height a frontal view draws between two feet on the
- * floor, in leg lengths (the clip's mean). Seen from the front a foot's depth is
- * drawn as height, so a planted foot behind may sit above one in front — by a
- * step's depth foreshortened by the camera's elevation: 0.14 on the tests'
- * synthetic frontal walk (#280), where that is the gap on every frame both feet
- * are down. A foot higher than the other by this much or more is in the air and
- * the vertical speed does not read it down. Near the top of a run's swing the
- * lifted foot is nearly still while the landed foot still settles, so on a run's
- * short stances it read as moving with the ground and was planted (0.36 above
- * on the tests' frontal run carried on a floor, 0.72 on a frontal run
- * reference); ankle height reads those frames.
- */
-export const DEPTH_BAND = 0.25;
-
-/**
  * A clip whose two support signals contradict on more than this share of the
  * frames both read is read as a frontal view (rig-c/pose#280), when its stride
  * also shows in depth (`strideInDepth`). A frontal walk contradicts at every
@@ -884,58 +465,6 @@ export const DEPTH_BAND = 0.25;
  * can make, one frame a step, is 8.3 % of a 1 s cycle at 24 fps (2 of 24).
  */
 export const FRONTAL_DISAGREE = 0.05;
-
-/** rig-c/pose#280: the two support signals of a clip, and which one decided each frame's support. */
-export interface SupportSignal {
-  /** The frames the signals contradict (`speedSignalOf`), of `read` frames both read. */
-  contradict: number[];
-  read: number;
-  /** Each side's ankle range in the picture, relative to its hip (5th to 95th percentile), px: the stride shows in y on a frontal view and in x on a side view. */
-  range: Record<Side, { x: number; y: number }>;
-  /** The stride shows in depth (y range over x range on both sides), the signals contradict on more than `FRONTAL_DISAGREE` of the frames, and the ground's motion is resolved (`groundResolved`): the support comes from the vertical speed. */
-  frontal: boolean;
-  /** Each side's ground speed (`speedSignalOf`): the median vertical step of its ankle, picture px a frame, y down. */
-  ground: Record<Side, number>;
-  /** The hips' ground speed: the median vertical step of mid_hip outside every jump, picture px a frame, y down (the body approaching a fixed camera, rig-c/pose#379). */
-  hipStep: number;
-  /**
-   * rig-c/pose#379: the ground moves in the picture by at least `STILL_SPEED` a
-   * frame — each side's planted feet slide that fast (a gait in place), or the
-   * hips do (a gait travelling toward a fixed camera). Only then can the vertical
-   * speed tell a still ankle (a heel held on its toe, a swing foot at its apex
-   * or hovering before it lands) from one moving with the ground, and only then
-   * does it decide. False: the clip is read by ankle height whatever the
-   * contradictions, which the `support:` line then says.
-   */
-  groundResolved: boolean;
-  /** Per frame, the vertical speed's reading: the side down, both, or null (a jump, or neither foot moving with the ground). */
-  contact: Contact[];
-  /** Per frame, ankle height's reading (the support before #280). */
-  height: Array<Side | null>;
-  /** Per frame, the signal that decided the support: `speed`, `height`, or null where no foot supports. */
-  by: Array<'speed' | 'height' | null>;
-}
-
-/** Each side's ankle range relative to its hip, px, x and y (5th to 95th percentile). */
-function rangeOf(ankle: Record<Side, readonly Pt[]>, hip: Record<Side, readonly Pt[]>): Record<Side, { x: number; y: number }> {
-  const span = (xs: number[]) => percentile(xs, 0.95) - percentile(xs, 0.05);
-  const out = {} as Record<Side, { x: number; y: number }>;
-  for (const s of SIDES) out[s] = { x: span(ankle[s].map((a, i) => a[0] - hip[s][i]![0])), y: span(ankle[s].map((a, i) => a[1] - hip[s][i]![1])) };
-  return out;
-}
-
-/** rig-c/pose#379: the hips' ground speed — the median vertical step of mid_hip over the steps outside every jump, picture px a frame (0 with none). */
-function hipStepOf(hip: Record<Side, readonly Pt[]>, jumps: readonly (readonly [number, number])[]): number {
-  const n = hip.r.length;
-  const jump = new Array<boolean>(n).fill(false);
-  for (const [a, b] of jumps) for (let i = a; i <= b; i++) jump[i] = true;
-  const steps: number[] = [];
-  for (let i = 1; i < n; i++) {
-    if (jump[i] || jump[i - 1]) continue;
-    steps.push((hip.r[i]![1] + hip.l[i]![1]) / 2 - (hip.r[i - 1]![1] + hip.l[i - 1]![1]) / 2);
-  }
-  return steps.length === 0 ? 0 : percentile(steps, 0.5);
-}
 
 /**
  * rig-c/pose#280: the support from the ankle's vertical speed, on a frontal
@@ -1030,21 +559,8 @@ function frontalOf(ankle: Record<Side, readonly Pt[]>, hip: Record<Side, readonl
   return { legLength: feet.legLength, support, supports, jumps: feet.jumps, steps: [], changes, signal: signal(by) };
 }
 
-/** One support span's shift onto the floor (rig-c/pose#85): its side, its frames, and floor − its planted height, world units. */
-export interface FloorShift {
-  side: Side;
-  frames: [number, number];
-  shift: number;
-}
-
-/** Where the planted feet were put (rig-c/pose#85): the floor's world y, whether `--floor` gave it, and each support span's shift. */
-export interface Floor {
-  y: number;
-  given: boolean;
-  shifts: FloorShift[];
-}
-
 let trackFn: ((i: number, s: Side) => number) | undefined;
+
 /** rig-c/pose#285: `plantHip`'s `held`, read by `placeHip` as `trackFn` is. */
 let heldFn: ((i: number, s: Side, at: number) => Pt) | undefined;
 
@@ -1109,12 +625,6 @@ export function plantHip(feet: Feet, offset: (i: number, s: Side) => Pt, travel:
   }
 }
 
-/** In place (rig-c/pose#92): the hip's x travel from the first frame to the last before the loop was closed, world units, and the frames it was spread over. */
-export interface Closure {
-  drift: number;
-  frames: number;
-}
-
 /**
  * Close an in-place loop (rig-c/pose#92, #224): when support spans repeat across
  * multiple cycles, measure the per-cycle x drift between matching phase frames
@@ -1172,13 +682,6 @@ export function closeHeights(heights: readonly number[], supports: Feet['support
   const b = ks[ks.length - 1]!;
   const perFrame = (heights[b]! - heights[a]!) / (supports[b]!.frames[0] - supports[a]!.frames[0]);
   return heights.map((h, k) => h - perFrame * supports[k]!.frames[0]);
-}
-
-/** A frame inside the blend after a change of support (or a landing): the side now supporting, and the world y its plant holds the ankle at. */
-export interface BlendFrame {
-  frame: number;
-  side: Side;
-  y: number;
 }
 
 /**
@@ -1326,21 +829,12 @@ function placeHip(feet: Feet, offset: (i: number, s: Side) => Pt, travel: (i: nu
   return { hip, anchors, blends };
 }
 
-// --- stance (rig-c/pose#60) --------------------------------------------------
-
-/**
- * A free leg is scaled within these factors to reach the floor (raised from below or lowered from above); past them the frame is reported, not forced.
- * The default: a frame whose leg the picture folds further has its lower bound from the leg's own range (`stanceRangeOf`, #95).
- */
-export const STANCE_BOUNDS: readonly [number, number] = [0.92, 1.08];
-
-/** Per side, per frame: the lower bound of the leg's stretch (#95). */
-export type StanceLower = Record<Side, readonly number[]>;
-
 /** Maximum per-frame relative step of the continuous figure-scale curve (`rig-c/pose#163`). */
 export const FIGURE_SCALE_STEP = 0.01;
+
 /** Consecutive frames whose raw figure height stays within this many pixels over ≥ `FROZEN_MIN_FRAMES` frames hold their span median (`rig-c/pose#163`). */
 export const FROZEN_STEP_PX = 0.5;
+
 export const FROZEN_MIN_FRAMES = 5;
 
 function medianOf(xs: readonly number[]): number {
@@ -1531,86 +1025,11 @@ export function scaleSupport(
   }
 }
 
-/** The lower bound on frame i for side s: the leg's own (#95), or the default. */
-function lowerOf(lower: StanceLower | undefined, s: Side, i: number): number {
-  return lower?.[s][i] ?? STANCE_BOUNDS[0];
-}
-
-/** The lowest lower bound per side over `frames`, where any is below the default (#95); null where none is. */
-function rangeUsed(lower: StanceLower | undefined, frames: ReadonlyArray<{ side: Side; frame: number }>): Partial<Record<Side, number>> | null {
-  const out: Partial<Record<Side, number>> = {};
-  for (const { side, frame } of frames) {
-    const lo = lowerOf(lower, side, frame);
-    if (lo < STANCE_BOUNDS[0]) out[side] = Math.min(out[side] ?? Infinity, lo);
-  }
-  return Object.keys(out).length === 0 ? null : out;
-}
-
 /** A lifted free foot is planted again only when its height comes back under this fraction of the tolerance (#87): hysteresis, a stated factor, not tuned. */
 export const STANCE_RELEASE = 0.8;
+
 /** A run of one state shorter than this many seconds, between two runs of the other state, takes their state (#87): a foot cannot take a stance for one frame. */
 export const STANCE_MIN_SECONDS = 0.1;
-
-/**
- * A free ankle's state on a frame (#60, #114): `both`, within the tolerance of
- * the supporting one in either direction, so both feet are planted; `lifted`,
- * past it above; `below`, past it below — a support error, not a stance, never
- * planted. Past the tolerance either way the pose's height is kept.
- */
-export type StanceState = 'both' | 'lifted' | 'below';
-
-/** A run of frames with one free side in one state. */
-export interface StanceRun {
-  /** `both`: the free ankle within the tolerance of the floor, so both feet are planted; `lifted`: past it above, `below`: past it below (#114), the pose's height kept. */
-  state: StanceState;
-  /** The side that is not supporting. */
-  side: Side;
-  frames: [number, number];
-  /** The free ankle's largest height above the supporting one in the picture, in that side's leg lengths (negative where it is below on every frame). */
-  maxHeight: number;
-  /** `below` (#114): the free ankle's largest distance below the supporting one in the picture, in that side's leg lengths. */
-  maxDepth?: number;
-  /** `both`: the smallest and largest stretch keyed (bounded); `lifted`: null. */
-  k: { min: number; max: number } | null;
-  /** #87: a run read in `state`, shorter than `STANCE_MIN_SECONDS` between two runs of the other state, which took their state; its frames are in their run too, and `k` is null. */
-  absorbed?: true;
-  /** rig-c/pose#237, on a `lifted` or `below` run under `--leg-scale`: the frames whose free ankle the clamps moved off the pose's height, and by how much. Absent when the pose's height was kept on every frame. */
-  moved?: FreeAnkleShift;
-}
-
-/** A run of planted-both frames whose stretch needed a factor past the bounds (or could not reach: `needed` null). */
-export interface StanceOver {
-  side: Side;
-  frames: [number, number];
-  /** The stretch the floor needed furthest from 1, or null where the free ankle is not below its leg's root. */
-  needed: number | null;
-  /** The free ankle's largest distance left from the floor after the bound, world units. */
-  left: number;
-  /** #95: the bound on the frame of `needed`, where the leg's own range set it below the default. */
-  bound?: [number, number];
-}
-
-export interface Stance {
-  /** The tolerance, in leg lengths (FEET's: the median picture hip → ankle of the free side). */
-  tolerance: number;
-  /** A lifted foot is planted again under `release × tolerance` (#87). */
-  release: number;
-  /** The shortest run kept as its own state, seconds (#87). */
-  minSeconds: number;
-  bounds: readonly [number, number];
-  /** #95: per side, the lowest lower bound the leg's own range set on a planted-both frame, where any is below `bounds[0]`. */
-  range?: Partial<Record<Side, number>>;
-  runs: StanceRun[];
-  over: StanceOver[];
-  /** Per frame: the free side and the stretch keyed on it, or null (lifted, a jump, no support). */
-  stretch: Array<{ side: Side; k: number } | null>;
-}
-
-/** World positions (y up) on one frame: each leg chain's first bone's origin and each ankle. */
-export interface StancePosed {
-  root: Record<Side, Pt>;
-  ankle: Record<Side, Pt>;
-}
 
 /**
  * Both feet planted when the free ankle is near the floor (rig-c/pose#60). On a
@@ -1639,60 +1058,6 @@ export interface StancePosed {
  * free side and with no frame between, takes their state, and is listed with
  * `absorbed`.
  */
-/**
- * Under `--stance` and `--leg-scale` (rig-c/pose#137), a free foot read `both`
- * (planted beside the supporting one within `tolerance`) whose posed ankle sits
- * above the floor (`ankle[free][1] > ankle[support][1]`) while neither the
- * whole leg (`lo >= STANCE_BOUNDS[0]`) nor its thigh (`s0 >= STANCE_BOUNDS[0]`)
- * is folded below `STANCE_BOUNDS[0]`, yet its shin was shortened below it
- * (`s1 < STANCE_BOUNDS[0]`), owes that shin shortening to a low knee / high
- * ankle split along a straight stance leg in the picture. Keeping the shortened
- * shin scale makes `--stance` multiply both thigh and shin by `needed`,
- * over-stretching the thigh (pushing the knee down), leaving the shin and foot
- * squashed, and exceeding `STANCE_BOUNDS[1]` so the free ankle floats off #85's
- * floor. Lifting the shin's scale to `min(1, s0)` before `stanceOf` reads
- * `needed` restores the straight leg's shin proportion first so the chain is
- * stretched only by the remaining gap.
- */
-export function unshortenStanceShin(
-  scales: Map<string, number[]>,
-  legs: Record<Side, { chain: Chain; ankleBone: string }>,
-  posed: (i: number) => StancePosed,
-  lower?: StanceLower,
-): (i: number, free?: Side) => StancePosed {
-  const copied = new Set<string>();
-  const ensureCopy = (b: string): number[] => {
-    const cur = scales.get(b)!;
-    if (copied.has(b)) return cur;
-    const copy = [...cur];
-    scales.set(b, copy);
-    copied.add(b);
-    return copy;
-  };
-  return (i: number, free?: Side): StancePosed => {
-    const p = posed(i);
-    if (free === undefined) return p;
-    if (lowerOf(lower, free, i) < STANCE_BOUNDS[0]) return p;
-    const support: Side = free === 'r' ? 'l' : 'r';
-    const floor = p.ankle[support][1];
-    const root = p.root[free][1];
-    const a = p.ankle[free][1];
-    if (!(root - a > 1e-9 && a > floor + 1e-9)) return p;
-    const bones = legs[free].chain.bones;
-    if (bones.length < 2) return p;
-    const b0 = bones[0]!;
-    const b1 = bones[bones.length - 1]!;
-    const arr0 = scales.get(b0);
-    const arr1 = scales.get(b1);
-    if (arr0 === undefined || arr1 === undefined) return p;
-    const s0 = arr0[i]!;
-    const s1 = arr1[i]!;
-    if (!(s0 >= STANCE_BOUNDS[0] && s1 < STANCE_BOUNDS[0])) return p;
-    ensureCopy(b1)[i] = Math.min(1, s0);
-    return posed(i);
-  };
-}
-
 export function stanceOf(feet: Feet, ankle: Record<Side, readonly Pt[]>, tolerance: number, posed: (i: number, free?: Side) => StancePosed, secondsOf: (run: [number, number]) => number, lower?: StanceLower): Stance {
   const n = feet.support.length;
   const stretch: Stance['stretch'] = new Array(n).fill(null);
@@ -1807,98 +1172,3 @@ export function stanceOf(feet: Feet, ankle: Record<Side, readonly Pt[]>, toleran
   const range = rangeUsed(lower, rows.flatMap((r, i) => (r !== null && r.state === 'both' ? [{ side: r.side, frame: i }] : [])));
   return { tolerance, release: STANCE_RELEASE, minSeconds: STANCE_MIN_SECONDS, bounds: STANCE_BOUNDS, ...(range === null ? {} : { range }), runs, over, stretch };
 }
-
-// --- the blend held on the floor (rig-c/pose#85) ------------------------------
-
-/** A supporting ankle already within this many world units of its anchor on a blend frame is left as it is: the landing check's origin tolerance (`verify.ts` ORIGIN_TOLERANCE). */
-export const BLEND_HOLD_WITHIN = 0.01;
-
-/** A run of blend frames on one supporting side whose leg was stretched. */
-export interface BlendRun {
-  side: Side;
-  frames: [number, number];
-  /** The smallest and largest stretch keyed (bounded). */
-  k: { min: number; max: number };
-  /** #95: the lowest lower bound on the run's frames, where the leg's own range set it below the default. */
-  lower?: number;
-}
-
-export interface BlendHold {
-  bounds: readonly [number, number];
-  /** #95: per side, the lowest lower bound the leg's own range set on a blend frame, where any is below `bounds[0]`. */
-  range?: Partial<Record<Side, number>>;
-  runs: BlendRun[];
-  /** Runs whose stretch needed a factor past the bounds: held at the bound, the remainder left to the blend. */
-  over: StanceOver[];
-  /** Per frame: the supporting side and the stretch keyed on it, or null. */
-  stretch: Array<{ side: Side; k: number } | null>;
-}
-
-/**
- * #425: with the source driving a walk's hip height, every supporting leg
- * must reach the floor. Use the blend hold's geometry and existing bounds,
- * but keep this solve separate from the report's blend-only reading.
- */
-export function holdSupportingFloor(feet: Pick<Feet, 'support'>, floor: number, posed: (i: number) => StancePosed, lower?: StanceLower): Pick<BlendHold, 'stretch' | 'over'> {
-  const frames: BlendFrame[] = [];
-  feet.support.forEach((side, frame) => {
-    if (side !== null) frames.push({ frame, side, y: floor });
-  });
-  const held = holdBlend(frames, feet.support.length, posed, lower);
-  return { stretch: held.stretch, over: held.over };
-}
-
-/**
- * The supporting foot does not leave the floor during a blend (rig-c/pose#85).
- * On a blend frame the hip is between the old derivation and the new, so the
- * supporting ankle is off the y its plant holds. Its leg is stretched along its
- * chain about the chain's root, as `--stance` stretches a free leg (`stanceOf`):
- * k = (root y − anchor y) / (root y − ankle y) on the posed rig (`posed`, world,
- * y up), held within `STANCE_BOUNDS` — its lower bound on the frame the leg's own
- * (`lower`, #95) as `stanceOf`'s; a frame past them is listed in `over`, and
- * the remainder stays with the blend. An ankle within `BLEND_HOLD_WITHIN` of the
- * anchor is not stretched.
- */
-export function holdBlend(blends: readonly BlendFrame[], n: number, posed: (i: number) => StancePosed, lower?: StanceLower): BlendHold {
-  const stretch: BlendHold['stretch'] = new Array(n).fill(null);
-  const runs: BlendRun[] = [];
-  const over: StanceOver[] = [];
-  const held: Array<{ side: Side; frame: number }> = [];
-  for (const b of blends) {
-    const p = posed(b.frame);
-    const root = p.root[b.side][1];
-    const a = p.ankle[b.side][1];
-    if (Math.abs(a - b.y) <= BLEND_HOLD_WITHIN) continue;
-    held.push({ side: b.side, frame: b.frame });
-    const ok = root - a > 1e-9 && root - b.y > 1e-9;
-    const needed = ok ? (root - b.y) / (root - a) : null;
-    const lo = lowerOf(lower, b.side, b.frame);
-    const k = needed === null ? 1 : Math.min(Math.max(needed, lo), STANCE_BOUNDS[1]);
-    const left = Math.abs(root - k * (root - a) - b.y);
-    const bound = lo < STANCE_BOUNDS[0] ? { bound: [lo, STANCE_BOUNDS[1]] as [number, number] } : {};
-    if (k !== 1) {
-      stretch[b.frame] = { side: b.side, k };
-      const last = runs[runs.length - 1];
-      if (last !== undefined && last.side === b.side && last.frames[1] === b.frame - 1) {
-        last.frames[1] = b.frame;
-        last.k = { min: Math.min(last.k.min, k), max: Math.max(last.k.max, k) };
-        if (lo < STANCE_BOUNDS[0]) last.lower = Math.min(last.lower ?? Infinity, lo);
-      } else runs.push({ side: b.side, frames: [b.frame, b.frame], k: { min: k, max: k }, ...(lo < STANCE_BOUNDS[0] ? { lower: lo } : {}) });
-    }
-    if (needed !== null && needed >= lo && needed <= STANCE_BOUNDS[1]) continue;
-    const o = over[over.length - 1];
-    if (o !== undefined && o.side === b.side && o.frames[1] === b.frame - 1) {
-      o.frames[1] = b.frame;
-      const takes = o.needed !== null && (needed === null || Math.abs(needed - 1) > Math.abs(o.needed - 1));
-      o.needed = o.needed === null || needed === null ? null : takes ? needed : o.needed;
-      if (takes) {
-        delete o.bound;
-        Object.assign(o, bound);
-      }
-      o.left = Math.max(o.left, left);
-    } else over.push({ side: b.side, frames: [b.frame, b.frame], needed, left, ...bound });
-  }
-  const range = rangeUsed(lower, held);
-  return { bounds: STANCE_BOUNDS, ...(range === null ? {} : { range }), runs, over, stretch };
-}
-
