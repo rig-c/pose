@@ -73,7 +73,8 @@
  */
 import { screenToSpineDegrees } from '@rig-c/core/transform';
 import type { Body18 } from './joints.ts';
-import { isBody18, VIRTUAL } from './joints.ts';
+import { readPoints, type Hold } from './retarget-points.ts';
+import { median, pivotOf, rootsApart, scaleFitOf, windowPercentile, type Pivot, type ScaleFit } from './retarget-scale.ts';
 import type { Chain, JointMap, Rest, RigSets, RigSlots } from './map.ts';
 import { aimAngle, aimEnds, bodyYawSets, descends, faceYawSets, knownSetsOf, partBone, pointParts, rigPoint } from './map.ts';
 import type { DepthGait, Joint, Travel } from './pose.ts';
@@ -100,6 +101,11 @@ export {
   flipLine, hipOf, holdAcross, holdLine, holdShort, isAcross, meanSecondDiff, mergeRuns, pelvisLine,
   rangeLine, reachCostLine, reachOriginLine, reachOriginWarn, shortLine, spreadFlips, turnLine, wrap,
 } from './retarget-readings.ts';
+
+export { type Hold, pointOn } from './retarget-points.ts';
+export { type Pivot, type ScaleBand, type ScaleFit, withinPx } from './retarget-scale.ts';
+
+type Pt = [number, number];
 
 const DEG = 180 / Math.PI;
 
@@ -255,16 +261,6 @@ export interface PelvisReading {
   declined: Array<[number, number]>;
   /** rig-c/pose#344: the torso held over the swaying pelvis, in an in-place walk only. */
   anchor?: TorsoAnchor;
-}
-
-export interface Hold {
-  point: string;
-  /** First and last frame index held. */
-  from: number;
-  to: number;
-  /** The frame whose value was used. */
-  source: number;
-  why: string;
 }
 
 export interface BendEvent {
@@ -564,76 +560,6 @@ export interface FigureScaleReading {
   frames: FigureScaleFrame[];
 }
 
-/** The hip's pivot against the thigh roots, at setup (rig-c/pose#47). */
-export interface Pivot {
-  bone: string;
-  roots: [string, string];
-  /** Hip origin − the roots' midpoint, world units. */
-  offset: Pt;
-  distance: number;
-  /** The distance in hip widths (the roots' distance apart). */
-  hipWidths: number;
-}
-
-type Pt = [number, number];
-
-/** A ratio band, rig units per picture px: the rig's length over the picture's straight (95th percentile) length, to over its median. */
-export interface ScaleBand {
-  /** rig / picture 95th percentile — the factor that matches the length where the picture shows it longest. */
-  lo: number;
-  /** rig / picture median — the factor that matches it on the median frame. */
-  hi: number;
-}
-
-/** rig-c/pose#240: the figure scale beside what it could have been read off instead. */
-export interface ScaleFit {
-  /** The `translate.scale.pose` segment: its median picture length (what the factor divides by) against its 95th percentile. */
-  segment: { joints: [string, string]; median: number; straight: number; ratio: number };
-  /** Each side's leg, hip → ankle: the rig's at setup (thigh origin → ankle, units), the picture's median and 95th percentile (px), and the band rig ÷ those; null without both legs. */
-  leg: { rig: Record<Side, number>; median: Record<Side, number>; straight: Record<Side, number>; band: ScaleBand; within: boolean } | null;
-  /** The hips' width: the rig's thigh roots apart at setup (units), the picture's r_hip → l_hip median and 95th percentile (px), and the band; null without both legs and both hips read. */
-  hip: { rig: number; median: number; straight: number; band: ScaleBand; within: boolean } | null;
-  /** Whether `scale.factor` lies outside the leg band and outside the hip band (`withinPx`); null unless both are read. */
-  outside: boolean | null;
-  /** The translated joint's range over the frames, x and y: the pose's in px, the keyed bone's world origin in units — each also in leg lengths (the pose's straight leg, the rig's at setup, the two sides' mean) and hip widths (the pose's 95th percentile, the rig's at setup); null where the unit is not read. */
-  travel: {
-    joint: string;
-    bone: string;
-    pose: { x: number; y: number; legs: [number, number] | null; hips: [number, number] | null };
-    rig: { x: number; y: number; legs: [number, number] | null; hips: [number, number] | null };
-  };
-}
-
-/**
- * Whether `scale.factor` sizes a length as the picture shows it: the rig's
- * length carried into the picture by the factor (rig ÷ factor, px) lies between
- * the picture's median and 95th percentile, give or take one picture px — the
- * picture's own unit, so a band the picture never widened (a length it shows the
- * same on every frame) is not missed by a rounding the picture cannot show.
- */
-export function withinPx(factor: number, rig: number, median: number, straight: number): boolean {
-  const px = rig / factor;
-  return px >= Math.min(median, straight) - 1 && px <= Math.max(median, straight) + 1;
-}
-
-/** The value of a point on one frame, or why it is not good. */
-export function pointOn(joints: Partial<Record<Body18, Joint>>, name: string, minScore: number): Pt | string {
-  if (isBody18(name)) {
-    const j = joints[name];
-    if (j === undefined || j.state === 'missing') return 'missing';
-    if (j.at === undefined) return `${j.state} without a position`;
-    if (j.score !== undefined && j.score < minScore) return `score ${j.score.toFixed(3)} < ${minScore}`;
-    return j.at;
-  }
-  const pair = VIRTUAL[name];
-  if (pair === undefined) return 'not a point';
-  const a = pointOn(joints, pair[0], minScore);
-  const b = pointOn(joints, pair[1], minScore);
-  if (typeof a === 'string') return `${pair[0]} ${a}`;
-  if (typeof b === 'string') return `${pair[1]} ${b}`;
-  return [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
-}
-
 /** Spine world degrees of a picture-space direction (y down). */
 export function pictureAngle(from: Pt, to: Pt): number {
   return screenToSpineDegrees(Math.atan2(to[1] - from[1], to[0] - from[0]) * DEG);
@@ -644,81 +570,11 @@ export function restAngle(rest: Rest, bone: string, aim: string): number {
   return aimAngle(rest, new Map([...rest].map(([n, b]) => [n, b.length])), bone, aim);
 }
 
-function median(xs: number[]): number {
-  const s = [...xs].sort((a, b) => a - b);
-  const m = s.length >> 1;
-  return s.length % 2 === 1 ? s[m]! : (s[m - 1]! + s[m]!) / 2;
-}
-
 /** A scale key: to 1e-6, so its rounding moves an ankle 500 units out by at most 0.00025. */
 const r6 = (v: number) => {
   const r = Math.round(v * 1e6) / 1e6;
   return Object.is(r, -0) ? 0 : r;
 };
-
-/** The translated bone's origin against the midpoint of the two legs' first bones, at setup. */
-function pivotOf(rest: Rest, bone: string | null, legs: ReturnType<typeof legsOf> | null): Pivot | null {
-  if (bone === null || legs === null || !('legs' in legs)) return null;
-  const roots: [string, string] = [legs.legs.r.chain.bones[0]!, legs.legs.l.chain.bones[0]!];
-  const a = rest.get(roots[0])!;
-  const b = rest.get(roots[1])!;
-  const h = rest.get(bone)!;
-  const offset: Pt = [h.worldX - (a.worldX + b.worldX) / 2, h.worldY - (a.worldY + b.worldY) / 2];
-  const width = Math.hypot(b.worldX - a.worldX, b.worldY - a.worldY);
-  const distance = Math.hypot(offset[0], offset[1]);
-  return { bone, roots, offset, distance, hipWidths: width > 1e-9 ? distance / width : NaN };
-}
-
-/** Two bones' setup origins apart, world units: the rig's hip width when they are the thigh roots. */
-function rootsApart(rest: Rest, a: string, b: string): number {
-  const x = rest.get(a)!;
-  const y = rest.get(b)!;
-  return Math.hypot(y.worldX - x.worldX, y.worldY - x.worldY);
-}
-
-const rangeOf = (xs: readonly number[]): number => (xs.length === 0 ? 0 : Math.max(...xs) - Math.min(...xs));
-
-/** rig-c/pose#240: the SCALE reading, from fields the retarget already read — nothing here changes a key. */
-function scaleFitOf(o: {
-  joints: [string, string]; joint: string; bone: string; lengths: number[]; factor: number;
-  series: ReadonlyMap<string, Pt[]>; good: ReadonlyMap<string, boolean[]>;
-  legLength: Record<Side, number> | null; legStraight: Record<Side, number> | null; rigLeg: Record<Side, number> | null;
-  rigHip: number | null; origin: readonly Pt[];
-}): ScaleFit {
-  const segMedian = median(o.lengths);
-  const segStraight = percentile(o.lengths, STRAIGHT_PERCENTILE);
-  const leg = o.legLength === null || o.legStraight === null || o.rigLeg === null ? null : (() => {
-    const rig = o.rigLeg!, med = o.legLength!, str = o.legStraight!;
-    const at = (q: Record<Side, number>) => SIDES.map((s) => rig[s] / q[s]);
-    return { rig, median: med, straight: str, band: { lo: Math.min(...at(str)), hi: Math.max(...at(med)) }, within: SIDES.some((s) => withinPx(o.factor, rig[s], med[s], str[s])) };
-  })();
-  const hipWidths: number[] = [];
-  const R = o.series.get('r_hip'), L = o.series.get('l_hip'), gr = o.good.get('r_hip'), gl = o.good.get('l_hip');
-  if (R !== undefined && L !== undefined && gr !== undefined && gl !== undefined) {
-    for (let i = 0; i < R.length; i++) if (gr[i] && gl[i]) hipWidths.push(Math.hypot(L[i]![0] - R[i]![0], L[i]![1] - R[i]![1]));
-  }
-  const hipMedian = hipWidths.length === 0 ? NaN : median(hipWidths);
-  const hipStraight = percentile(hipWidths, STRAIGHT_PERCENTILE);
-  const hip = o.rigHip === null || !(hipMedian > 1e-6) || !(hipStraight > 1e-6) || !(o.rigHip > 1e-6) ? null
-    : { rig: o.rigHip, median: hipMedian, straight: hipStraight, band: { lo: o.rigHip / hipStraight, hi: o.rigHip / hipMedian }, within: withinPx(o.factor, o.rigHip, hipMedian, hipStraight) };
-  const P = o.series.get(o.joint)!;
-  const px = rangeOf(P.map((p) => p[0])), py = rangeOf(P.map((p) => p[1]));
-  const ux = rangeOf(o.origin.map((p) => p[0])), uy = rangeOf(o.origin.map((p) => p[1]));
-  const mean = (q: Record<Side, number>) => (q.r + q.l) / 2;
-  const per = (x: number, y: number, unit: number | null): [number, number] | null => (unit === null || !(unit > 1e-6) ? null : [x / unit, y / unit]);
-  return {
-    segment: { joints: o.joints, median: segMedian, straight: segStraight, ratio: segMedian / segStraight },
-    leg,
-    hip,
-    outside: leg === null || hip === null ? null : !leg.within && !hip.within,
-    travel: {
-      joint: o.joint,
-      bone: o.bone,
-      pose: { x: px, y: py, legs: per(px, py, o.legStraight === null ? null : mean(o.legStraight)), hips: per(px, py, hip === null ? null : hip.straight) },
-      rig: { x: ux, y: uy, legs: per(ux, uy, o.rigLeg === null ? null : mean(o.rigLeg)), hips: per(ux, uy, hip === null ? null : hip.rig) },
-    },
-  };
-}
 
 /**
  * Retarget. Refuses (every reason at once) when a point the map needs is never
@@ -749,62 +605,7 @@ export function retarget(rest: Rest, map: JointMap, frames: ReadonlyArray<Partia
     p.add('ANCHOR_HEAD', '"anchor" anchors a set\'s hand to the head bone\'s local frame, and no chain of the map carries the eye line (joints r_eye → l_eye)');
   }
 
-  // Every point the map reads, held where it is not good.
-  const needed = new Set<string>();
-  for (const c of map.chains) c.joints.forEach((j) => needed.add(j));
-  if (map.translate !== null) {
-    needed.add(map.translate.joint);
-    map.translate.scale.pose.forEach((j) => needed.add(j));
-  }
-  if (map.face !== undefined) {
-    needed.add('nose');
-    needed.add('r_eye');
-    needed.add('l_eye');
-  }
-  if (map.body !== undefined) {
-    needed.add('r_shoulder');
-    needed.add('l_shoulder');
-  }
-  const series = new Map<string, Pt[]>();
-  const good = new Map<string, boolean[]>();
-  const holds: Hold[] = [];
-  /** A point held where it is not good; or why it is good on no frame. */
-  const heldOf = (name: string): { at: Pt[]; good: boolean[]; holds: Hold[] } | { never: string } => {
-    const raw = frames.map((f) => pointOn(f, name, opts.minScore));
-    const firstGood = raw.findIndex((v) => typeof v !== 'string');
-    if (firstGood < 0) return { never: [...new Set(raw as string[])].slice(0, 3).join('; ') };
-    const out: Pt[] = [];
-    const spans: Hold[] = [];
-    let last = firstGood;
-    let span: Hold | null = null;
-    for (let i = 0; i < n; i++) {
-      const v = raw[i]!;
-      if (typeof v !== 'string') {
-        out.push(v);
-        last = i;
-        span = null;
-        continue;
-      }
-      out.push(raw[last]! as Pt);
-      if (span !== null && span.source === last && span.why === v) span.to = i;
-      else {
-        span = { point: name, from: i, to: i, source: last, why: v };
-        spans.push(span);
-      }
-    }
-    return { at: out, good: raw.map((v) => typeof v !== 'string'), holds: spans };
-  };
-  for (const name of [...needed].sort()) {
-    const h = heldOf(name);
-    if ('never' in h) {
-      p.add('POSE_POINT_NEVER_GOOD', `point "${name}" is good on none of the ${n} frames (${h.never}); the map needs it, and there is no value to hold`);
-      continue;
-    }
-    holds.push(...h.holds);
-    series.set(name, h.at);
-    good.set(name, h.good);
-  }
-  p.throwIfAny();
+  const { series, good, holds, heldOf, heldPt } = readPoints(map, frames, opts.minScore, p);
 
   // TURN: the lines across the body, read from the pose (held as the
   // map's points are, whether or not the map uses them). A reading; no key moves.
@@ -1074,20 +875,6 @@ export function retarget(rest: Rest, map: JointMap, frames: ReadonlyArray<Partia
     if (feet !== null) feet = contactKeysOf(feet, opts.contactKeys);
     else p.add('CONTACT_KEYS', `--contact-keys sets which foot supports, and no support is read: ${legs !== null && 'problems' in legs ? legs.problems.join('; ') : `the map's chains use ${['r_hip', 'l_hip', 'r_ankle', 'l_ankle'].filter((j) => !series.has(j)).join(', ')} nowhere`}`);
   }
-  const heldPt = (name: string): Pt[] | null => {
-    const known = series.get(name);
-    if (known !== undefined) return known;
-    const h = heldOf(name);
-    return 'never' in h ? null : h.at;
-  };
-  const winPercentile = (xs: readonly number[], w: number, q: number): number[] => {
-    const effW = Math.min(w, Math.floor((n - 1) / 2));
-    if (effW <= 0) return [...xs];
-    return xs.map((_, i) => {
-      const c = Math.max(effW, Math.min(n - 1 - effW, i));
-      return percentile(xs.slice(c - effW, c + effW + 1), q);
-    });
-  };
   const dist2 = (a: Pt, b: Pt): number => Math.hypot(b[0] - a[0], b[1] - a[1]);
   let fixedCamera = false;
   const rawFigureHeight: number[] = (() => {
@@ -1105,22 +892,22 @@ export function retarget(rest: Rest, map: JointMap, frames: ReadonlyArray<Partia
       );
       if (legSum.every((v) => v > 1e-6)) {
         if (n > 160) {
-          const seriesList: number[][] = [winPercentile(legSum, 75, STRAIGHT_PERCENTILE)];
+          const seriesList: number[][] = [windowPercentile(legSum, 75, STRAIGHT_PERCENTILE)];
           const rs = heldPt('r_shoulder');
           const ls = heldPt('l_shoulder');
           if (rs !== null && ls !== null) {
             const shW = rs.map((r, i) => dist2(r, ls[i]!));
-            if (shW.every((v) => v > 1e-6)) seriesList.push(winPercentile(shW, 75, STRAIGHT_PERCENTILE));
+            if (shW.every((v) => v > 1e-6)) seriesList.push(windowPercentile(shW, 75, STRAIGHT_PERCENTILE));
           }
           const re = heldPt('r_eye');
           const le = heldPt('l_eye');
           if (re !== null && le !== null) {
             const eyeW = re.map((r, i) => dist2(r, le[i]!));
-            if (eyeW.every((v) => v > 1e-6)) seriesList.push(winPercentile(eyeW, 75, STRAIGHT_PERCENTILE));
+            if (eyeW.every((v) => v > 1e-6)) seriesList.push(windowPercentile(eyeW, 75, STRAIGHT_PERCENTILE));
           }
           if (kr !== null && kl !== null) {
             const thighMin = hr.map((r, i) => Math.min(dist2(r, kr[i]!), dist2(hl[i]!, kl[i]!)));
-            if (thighMin.every((v) => v > 1e-6)) seriesList.push(winPercentile(thighMin, 75, 0.5));
+            if (thighMin.every((v) => v > 1e-6)) seriesList.push(windowPercentile(thighMin, 75, 0.5));
           }
           const rel = heldPt('r_elbow');
           const lel = heldPt('l_elbow');
@@ -1128,7 +915,7 @@ export function retarget(rest: Rest, map: JointMap, frames: ReadonlyArray<Partia
           const lw = heldPt('l_wrist');
           if (rs !== null && ls !== null && rel !== null && lel !== null && rw !== null && lw !== null) {
             const armSum = rs.map((r, i) => Math.max(dist2(r, rel[i]!) + dist2(rel[i]!, rw[i]!), dist2(ls[i]!, lel[i]!) + dist2(lel[i]!, lw[i]!)));
-            if (armSum.every((v) => v > 1e-6)) seriesList.push(winPercentile(armSum, 75, 0.5));
+            if (armSum.every((v) => v > 1e-6)) seriesList.push(windowPercentile(armSum, 75, 0.5));
           }
           if (seriesList.length >= 3) {
             const norms = seriesList.map((s) => s.map((v) => v / s[0]!));
@@ -1150,7 +937,7 @@ export function retarget(rest: Rest, map: JointMap, frames: ReadonlyArray<Partia
             rs !== null && ls !== null
               ? legSum.map((l, i) => l + dist2([(hr[i]![0] + hl[i]![0]) / 2, (hr[i]![1] + hl[i]![1]) / 2], [(rs[i]![0] + ls[i]![0]) / 2, (rs[i]![1] + ls[i]![1]) / 2]))
               : legSum;
-          const out = winPercentile(segH, 15, STRAIGHT_PERCENTILE);
+          const out = windowPercentile(segH, 15, STRAIGHT_PERCENTILE);
           if (feet !== null) {
             const ms = feet.supports.map((sp) => percentile(segH.slice(sp.frames[0], sp.frames[1] + 1), STRAIGHT_PERCENTILE));
             feet.supports.forEach((sp, k) => {
