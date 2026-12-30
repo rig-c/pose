@@ -472,7 +472,7 @@ describe('#285: an in-place run under --plant-feet --leg-scale — the planted h
     const muts: Array<{ name: string; file: string; from: string; to: string; extra: string[] }> = [
       {
         name: 'the outgoing leg at the hand-over frame\'s scale',
-        file: 'retarget.ts',
+        file: 'retarget-plant.ts',
         from: 'const held = legScaleOn ? (i: number, s: Side, at: number) => tipOf(rest, poseLegsWith(i, askedScales, at), ankleBone(s)) : undefined;',
         to: 'const held = legScaleOn ? (i: number, s: Side) => tipOf(rest, poseLegsWith(i, askedScales), ankleBone(s)) : undefined;',
         extra: ['--leg-scale', '0.4,1.05'],

@@ -228,7 +228,7 @@ describe('#47: --leg-scale and --plant-feet', () => {
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const path = join(d, 'src', 'retarget.ts');
+      const path = join(d, 'src', 'retarget-plant.ts');
       const from = 'const solvedKey = (b: string, i: number) => legPoses?.[i]!.solved.get(b);';
       const before = readFileSync(path, 'utf8');
       expect(before.split(from)).toHaveLength(2);
@@ -866,7 +866,7 @@ describe('#47: --leg-scale and --plant-feet', () => {
         cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
         cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
         cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-        const path = join(d, 'src', 'retarget.ts');
+        const path = join(d, 'src', 'retarget-plant.ts');
         const from = '    stretchChain(supportHold.stretch);\n';
         const before = readFileSync(path, 'utf8');
         expect(before.split(from)).toHaveLength(2);

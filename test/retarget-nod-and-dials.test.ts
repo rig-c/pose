@@ -172,7 +172,7 @@ describe('#190 / #205: beat nod: clamped head.translate.y drives pitch_dial and 
       cpSync(join(ROOT, 'src'), join(dZero, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(dZero, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(dZero, 'package.json'));
-      const pathZero = join(dZero, 'src', 'retarget.ts');
+      const pathZero = join(dZero, 'src', 'retarget-nod.ts');
       const fromPitch = 'export const NOD_RESIDUAL_PITCH_GAIN = 2.8;';
       const fromHead = 'export const NOD_RESIDUAL_HEAD_GAIN = 1.6;';
       const before = readFileSync(pathZero, 'utf8');
@@ -200,7 +200,7 @@ describe('#190 / #205: beat nod: clamped head.translate.y drives pitch_dial and 
       cpSync(join(ROOT, 'src'), join(dRes, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(dRes, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(dRes, 'package.json'));
-      const pathRes = join(dRes, 'src', 'retarget.ts');
+      const pathRes = join(dRes, 'src', 'retarget-nod.ts');
       const fromClamped = 'const nodCoupled = headNodReading !== null && headNodReading.residual.some((r) => r !== 0) ? headNodReading.clampedY : null;';
       expect(before.split(fromClamped)).toHaveLength(2);
       writeFileSync(
@@ -354,7 +354,7 @@ describe('#241: the head nod — a NOD line, a map switch, and a loop\'s nod rea
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const path = join(d, 'src', 'retarget.ts');
+      const path = join(d, 'src', 'retarget-nod.ts');
       const src = readFileSync(path, 'utf8');
       const from = "opts.loop === true ? 'wrapped' : 'cut'";
       expect(src.split(from)).toHaveLength(2);

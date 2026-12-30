@@ -131,7 +131,7 @@ describe('#107: --leg-scale clamp floor does not lift the hip, and POSTURE reads
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const path = join(d, 'src', 'retarget.ts');
+      const path = join(d, 'src', 'retarget-plant.ts');
       const from = 'const lp = poseLegsWith(i, askedScales);';
       const before = readFileSync(path, 'utf8');
       expect(before.split(from)).toHaveLength(2);
@@ -320,7 +320,7 @@ describe('#133: a supporting leg that asks under --leg-scale\'s floor is scaled 
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const path = join(d, 'src', 'retarget.ts');
+      const path = join(d, 'src', 'retarget-plant.ts');
       const from = 'scaleSupport(legScale, scales, feet, L, hip, (i, s) => offsets[i]![s], (i, s) => tipOf(rest, poseLegs(i), L[s].ankleBone));';
       const before = readFileSync(path, 'utf8');
       expect(before.split(from)).toHaveLength(2);
@@ -424,7 +424,7 @@ describe('#137: under --stance and --leg-scale, a straight stance leg whose shin
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const path = join(d, 'src', 'retarget.ts');
+      const path = join(d, 'src', 'retarget-plant.ts');
       const from = 'legScaleOn ? unshortenStanceShin(scales, L, posedFeet, lower) : posedFeet';
       const before = readFileSync(path, 'utf8');
       expect(before.split(from)).toHaveLength(2);
@@ -566,7 +566,7 @@ describe('leg-scale (#148): one straight length per segment for both legs, so co
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const path = join(d, 'src', 'retarget.ts');
+      const path = join(d, 'src', 'retarget-legs.ts');
       const from = 'const ls = legScaleOf(seg.lengths, limits, straightByKind.get(seg.kind)! * rigShareOf(seg));';
       const before = readFileSync(path, 'utf8');
       expect(before.split(from)).toHaveLength(2);

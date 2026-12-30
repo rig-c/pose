@@ -1433,19 +1433,17 @@ describe('#208: two-reference regression gate and standing continuity assertions
       // Mutant #205: reintroduce unbounded headNodReading.residual instead of clampedY.
       // Must go red by name on BOTH references (dancer and second).
       {
-        const pRet = join(d205, 'src', 'retarget.ts');
+        const pRet = join(d205, 'src', 'retarget-gestures.ts');
         const src = readFileSync(pRet, 'utf8');
         const from1 = 'const nodY = headNodReading.clampedY[i] ?? 0;';
         const from2 =
           'const nodCoupled = headNodReading !== null && headNodReading.residual.some((r) => r !== 0) ? headNodReading.clampedY : null;';
         expect(src.split(from1)).toHaveLength(2);
-        expect(src.split(from2)).toHaveLength(2);
-        writeFileSync(
-          pRet,
-          src
-            .replace(from1, 'const nodY = headNodReading.residual[i] ?? 0;')
-            .replace(from2, 'const nodCoupled = headNodReading !== null ? headNodReading.residual : null;'),
-        );
+        const pNod = join(d205, 'src', 'retarget-nod.ts');
+        const nod = readFileSync(pNod, 'utf8');
+        expect(nod.split(from2)).toHaveLength(2);
+        writeFileSync(pRet, src.replace(from1, 'const nodY = headNodReading.residual[i] ?? 0;'));
+        writeFileSync(pNod, nod.replace(from2, 'const nodCoupled = headNodReading !== null ? headNodReading.residual : null;'));
 
         const mWork = tempDir();
         const mDancer = runReference(setupDancerRef(mWork), join(d205, 'cli.ts'));
@@ -1469,7 +1467,7 @@ describe('#208: two-reference regression gate and standing continuity assertions
         expect(swSrc.split(swFrom)).toHaveLength(2);
         writeFileSync(pSw, swSrc.replace(swFrom, 'const parentTg = undefined;'));
 
-        const pRet = join(d206, 'src', 'retarget.ts');
+        const pRet = join(d206, 'src', 'retarget-bridges.ts');
         const retSrc = readFileSync(pRet, 'utf8');
         const from1 = 'const parentTg = bIdx > 0 ? targets.get(ch.bones[bIdx - 1]!) : undefined;';
         const from2 =

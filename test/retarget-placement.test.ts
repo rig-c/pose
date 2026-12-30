@@ -193,7 +193,7 @@ describe('--raised-by-head (#62): a raised arm\'s wrist placed against the head,
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const path = join(d, 'src', 'retarget.ts');
+      const path = join(d, 'src', 'retarget-placement.ts');
       const from = '          t0[i] = a0;\n          t1[i] = a1;\n';
       const before = readFileSync(path, 'utf8');
       expect(before.split(from)).toHaveLength(2);
@@ -502,7 +502,7 @@ describe('"place": "by-hip" (#93): a hand that meets the body placed by its offs
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const path = join(d, 'src', 'retarget.ts');
+      const path = join(d, 'src', 'retarget-placement.ts');
       const from = '          t0[i] = a0;\n          t1[i] = a1;\n';
       const before = readFileSync(path, 'utf8');
       expect(before.split(from)).toHaveLength(2);
@@ -523,12 +523,12 @@ describe('"place": "by-hip" (#93): a hand that meets the body placed by its offs
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const path = join(d, 'src', 'retarget.ts');
+      const path = join(d, 'src', 'retarget-placement.ts');
       // The target off the mid-hip by the reference's px times the figure scale (the trunk's, 1.5), as the pose's angles would put it.
       const from = 'const target: Pt = [h.centre[0] + ref[0] * rigEye, h.centre[1] + ref[1] * rigEye];';
       const before = readFileSync(path, 'utf8');
       expect(before.split(from)).toHaveLength(2);
-      writeFileSync(path, before.replace(from, 'const target: Pt = [h.centre[0] + ref[0] * refEye * (scale?.factor ?? 1), h.centre[1] + ref[1] * refEye * (scale?.factor ?? 1)];'));
+      writeFileSync(path, before.replace(from, 'const target: Pt = [h.centre[0] + ref[0] * refEye * (input.scale?.factor ?? 1), h.centre[1] + ref[1] * refEye * (input.scale?.factor ?? 1)];'));
       const { ran, off } = byHipTest(join(d, 'cli.ts'));
       expect(ran.status).toBe(0);
       expect(off.length).toBe(8);

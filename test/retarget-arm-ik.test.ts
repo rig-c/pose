@@ -121,7 +121,7 @@ describe('#179 and #181: wrist-to-head distance gate for --raised-by-head and de
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const path = join(d, 'src', 'retarget.ts');
+      const path = join(d, 'src', 'retarget-placement.ts');
       const from = 'const up = isChainHeadPlaced(set, c, drawn);';
       const before = readFileSync(path, 'utf8');
       expect(before.split(from)).toHaveLength(2);
@@ -185,7 +185,7 @@ describe('#179 and #181: wrist-to-head distance gate for --raised-by-head and de
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const path = join(d, 'src', 'retarget.ts');
+      const path = join(d, 'src', 'retarget-nod.ts');
       const from = 'const rawNod = refEN.map((v, i) => (v - nodBase[i]!) * nodScale!);';
       const before = readFileSync(path, 'utf8');
       expect(before.split(from)).toHaveLength(2);
@@ -275,7 +275,7 @@ describe('#179 and #181: wrist-to-head distance gate for --raised-by-head and de
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const path = join(d, 'src', 'retarget.ts');
+      const path = join(d, 'src', 'retarget-targets.ts');
       const from = 'const spans = holdAcross(targets.get(b)!, fraction, opts.short, opts.flip, restDir);';
       const before = readFileSync(path, 'utf8');
       expect(before.split(from)).toHaveLength(2);
@@ -448,7 +448,7 @@ describe('#188: symmetric gesture set normalisation and declared support-arm anc
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const path = join(d, 'src', 'retarget.ts');
+      const path = join(d, 'src', 'retarget-gestures.ts');
       const from = 'if (set.chains.length !== 2) return null;';
       const before = readFileSync(path, 'utf8');
       expect(before.split(from)).toHaveLength(2);
@@ -528,7 +528,7 @@ describe('#188: symmetric gesture set normalisation and declared support-arm anc
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const path = join(d, 'src', 'retarget.ts');
+      const path = join(d, 'src', 'retarget-gestures.ts');
       const from1 = 'const solveSupportChainFrame = (set: (typeof map.alternates)[number], c: Chain, i: number): void => {';
       const from2 = 'if (c.bones.length < 2 || c.joints.length < 3) return null;';
       const before = readFileSync(path, 'utf8');
@@ -750,7 +750,7 @@ describe('#191: head-anchored end-effector two-link IK inside art turn range', (
         cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
         cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
         cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-        const path = join(d, 'src', 'retarget.ts');
+        const path = join(d, 'src', 'retarget-gestures.ts');
         const from = "export const HEAD_ANCHOR_FRAME: 'head-local' | 'world-fixed' | 'off' = 'head-local';";
         const before = readFileSync(path, 'utf8');
         expect(before.split(from)).toHaveLength(2);

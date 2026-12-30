@@ -121,18 +121,16 @@ describe('figure growth over the dance (#159): rolling leg-scale straight length
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const path = join(d, 'src', 'retarget.ts');
+      const path = join(d, 'src', 'retarget-legs.ts');
       const before = readFileSync(path, 'utf8');
       const fromLeg = 'if (!inPlace && n > 25) {';
       const fromNod = 'const maxNod = !inPlace && neckRestLen > 1e-6 ? 0.02 * neckRestLen : Infinity;';
       expect(before.split(fromLeg)).toHaveLength(2);
-      expect(before.split(fromNod)).toHaveLength(2);
-      writeFileSync(
-        path,
-        before
-          .replace(fromLeg, 'if (false) {')
-          .replace(fromNod, 'const maxNod = Infinity;'),
-      );
+      const nodPath = join(d, 'src', 'retarget-nod.ts');
+      const nodBefore = readFileSync(nodPath, 'utf8');
+      expect(nodBefore.split(fromNod)).toHaveLength(2);
+      writeFileSync(path, before.replace(fromLeg, 'if (false) {'));
+      writeFileSync(nodPath, nodBefore.replace(fromNod, 'const maxNod = Infinity;'));
 
       const cMut = setup({ rig: { bones: headRig }, map: mapWithHead(), pose: zoomDriftPose() });
       const rMut = retarget(cMut, ['--bends', 'clamp', '--leg-scale', '0.8,1.05', '--plant-feet', '--stance', '0.07'], join(d, 'cli.ts'));
@@ -636,7 +634,7 @@ describe('posture-invariant figure scale and trunk scaley foreshortening (#172)'
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const path = join(d, 'src', 'retarget.ts');
+      const path = join(d, 'src', 'retarget-camera.ts');
       const from = 'if (ar !== null && al !== null && hr !== null && hl !== null) {';
       const before = readFileSync(path, 'utf8');
       expect(before.split(from)).toHaveLength(2);
