@@ -7,6 +7,7 @@ import { r3, wrap } from './retarget-readings.ts';
 import type { DirectTargets } from './retarget-targets.ts';
 import type { WorldPose } from './retarget-world.ts';
 import { isRaised } from './switch.ts';
+import { bridgeAngle, bridgeChain } from './retarget-bridge-angles.ts';
 
 export function bridgeGestures(
   input: RetargetInput, direct: DirectTargets, world: WorldPose, alternates: Alternates, solvers: GestureSolvers,
@@ -29,15 +30,7 @@ export function bridgeGestures(
       const bIdx = ch !== undefined ? ch.bones.indexOf(s.bone) : -1;
       const parentTg = ch !== undefined && bIdx > 0 ? targets.get(ch.bones[bIdx - 1]!) : undefined;
       const tg = targets.get(s.bone)!;
-      const startA = parentTg !== undefined ? wrap(tg[lo - 1]! - parentTg[lo - 1]!) : tg[lo - 1]!;
-      const endA = parentTg !== undefined ? wrap(tg[hi + 1]! - parentTg[hi + 1]!) : tg[hi + 1]!;
-      const total = wrap(endA - startA);
-      const steps = hi - lo + 2;
-      for (let k = lo; k <= hi; k++) {
-        const localA = wrap(startA + ((k - lo + 1) / steps) * total);
-        tg[k] = parentTg !== undefined ? wrap(parentTg[k]! + localA) : localA;
-      }
-      s.step = r3(total / steps);
+      s.step = r3(bridgeAngle(s.bone, tg, parentTg, lo - 1, hi + 1));
     }
     const interpolateChainInJointSpace = (ch: Chain, i0: number, i1: number) => {
       const steps = i1 - i0;
@@ -47,13 +40,7 @@ export function bridgeGestures(
         const tg = targets.get(b);
         if (!tg) continue;
         const parentTg = bIdx > 0 ? targets.get(ch.bones[bIdx - 1]!) : undefined;
-        const startA = parentTg !== undefined ? wrap(tg[i0]! - parentTg[i0]!) : tg[i0]!;
-        const endA = parentTg !== undefined ? wrap(tg[i1]! - parentTg[i1]!) : tg[i1]!;
-        const total = wrap(endA - startA);
-        for (let k = i0 + 1; k < i1; k++) {
-          const localA = wrap(startA + ((k - i0) / steps) * total);
-          tg[k] = parentTg !== undefined ? wrap(parentTg[k]! + localA) : localA;
-        }
+        bridgeAngle(b, tg, parentTg, i0, i1);
       }
     };
     const holds = sw.chainHolds ?? [];
@@ -119,20 +106,7 @@ export function bridgeGestures(
           }
         }
         if (i0Bridge >= 0 && prevSw!.chains.includes(cn) && s.frames[0] - i0Bridge >= 2) {
-          const i1Bridge = s.frames[0];
-          const steps = i1Bridge - i0Bridge;
-          for (let bIdx = 0; bIdx < c.bones.length; bIdx++) {
-            const b = c.bones[bIdx]!;
-            const tg = targets.get(b)!;
-            const parentTg = bIdx > 0 ? targets.get(c.bones[bIdx - 1]!) : undefined;
-            const startA = parentTg !== undefined ? wrap(tg[i0Bridge]! - parentTg[i0Bridge]!) : tg[i0Bridge]!;
-            const endA = parentTg !== undefined ? wrap(tg[i1Bridge]! - parentTg[i1Bridge]!) : tg[i1Bridge]!;
-            const total = wrap(endA - startA);
-            for (let k = i0Bridge + 1; k < i1Bridge; k++) {
-              const localA = wrap(startA + ((k - i0Bridge) / steps) * total);
-              tg[k] = parentTg !== undefined ? wrap(parentTg[k]! + localA) : localA;
-            }
-          }
+          bridgeChain(targets, c, i0Bridge, s.frames[0]);
         } else if (loC >= 2 && covered.get(cn)?.[loC - 1] === true) {
           t0[loC - 1] = t0[loC - 2]!;
           t1[loC - 1] = t1[loC - 2]!;
@@ -152,18 +126,7 @@ export function bridgeGestures(
           for (const cn of set.chains) {
             const c = map.chains.find((x) => x.name === cn);
             if (!c) continue;
-            for (let bIdx = 0; bIdx < c.bones.length; bIdx++) {
-              const b = c.bones[bIdx]!;
-              const tg = targets.get(b)!;
-              const parentTg = bIdx > 0 ? targets.get(c.bones[bIdx - 1]!) : undefined;
-              const startA = parentTg !== undefined ? wrap(tg[loRamp]! - parentTg[loRamp]!) : tg[loRamp]!;
-              const endA = parentTg !== undefined ? wrap(tg[loShow]! - parentTg[loShow]!) : tg[loShow]!;
-              const total = wrap(endA - startA);
-              for (let k = loRamp + 1; k < loShow; k++) {
-                const localA = wrap(startA + ((k - loRamp) / steps) * total);
-                tg[k] = parentTg !== undefined ? wrap(parentTg[k]! + localA) : localA;
-              }
-            }
+            bridgeChain(targets, c, loRamp, loShow);
           }
         }
       }
@@ -250,20 +213,7 @@ export function bridgeGestures(
             return false;
           });
         if (i0 >= 0 && prevSw!.chains.includes(cn) && s.frames[0] - i0 >= 2 && chainShownInBridge) {
-          const i1 = s.frames[0];
-          const steps = i1 - i0;
-          for (let bIdx = 0; bIdx < c.bones.length; bIdx++) {
-            const b = c.bones[bIdx]!;
-            const tg = targets.get(b)!;
-            const parentTg = bIdx > 0 ? targets.get(c.bones[bIdx - 1]!) : undefined;
-            const startA = parentTg !== undefined ? wrap(tg[i0]! - parentTg[i0]!) : tg[i0]!;
-            const endA = parentTg !== undefined ? wrap(tg[i1]! - parentTg[i1]!) : tg[i1]!;
-            const total = wrap(endA - startA);
-            for (let k = i0 + 1; k < i1; k++) {
-              const localA = wrap(startA + ((k - i0) / steps) * total);
-              tg[k] = parentTg !== undefined ? wrap(parentTg[k]! + localA) : localA;
-            }
-          }
+          bridgeChain(targets, c, i0, s.frames[0]);
         } else {
           const b1 = c.bones[1]!;
           const t1 = targets.get(b1)!;
@@ -282,21 +232,7 @@ export function bridgeGestures(
         if (set.support.includes(c.name)) {
           for (let i = loShow; i <= hiShow; i++) solveSupportChainFrame(set, c, i);
           if (loGap < loShow && loGap >= 1) {
-            const i0 = loGap - 1;
-            const i1 = loShow;
-            const steps = i1 - i0;
-            for (let bIdx = 0; bIdx < c.bones.length; bIdx++) {
-              const b = c.bones[bIdx]!;
-              const tg = targets.get(b)!;
-              const parentTg = bIdx > 0 ? targets.get(c.bones[bIdx - 1]!) : undefined;
-              const startA = parentTg !== undefined ? wrap(tg[i0]! - parentTg[i0]!) : tg[i0]!;
-              const endA = parentTg !== undefined ? wrap(tg[i1]! - parentTg[i1]!) : tg[i1]!;
-              const total = wrap(endA - startA);
-              for (let k = loGap; k < loShow; k++) {
-                const localA = wrap(startA + ((k - i0) / steps) * total);
-                tg[k] = parentTg !== undefined ? wrap(parentTg[k]! + localA) : localA;
-              }
-            }
+            bridgeChain(targets, c, loGap - 1, loShow);
           }
         } else if (c.bones.length >= 2) {
           const [b0, b1] = c.bones as [string, string];
@@ -320,16 +256,7 @@ export function bridgeGestures(
               if (i >= s.frames[0] || outSign * wrap(t1[i]! - pair[1]) < 0) t1[i] = pair[1];
             }
             if (loGap <= loShow && loGap >= 1 && loShow + 1 <= hiShow) {
-              const i0 = loGap - 1;
-              const i1 = loShow + 1;
-              const steps = i1 - i0;
-              const startLocal = wrap(t1[i0]! - t0[i0]!);
-              const endLocal = wrap(t1[i1]! - t0[i1]!);
-              const totalLocal = wrap(endLocal - startLocal);
-              for (let k = loGap; k <= loShow; k++) {
-                const localA = wrap(startLocal + ((k - i0) / steps) * totalLocal);
-                t1[k] = wrap(t0[k]! + localA);
-              }
+              bridgeAngle(b1, t1, t0, loGap - 1, loShow + 1);
             }
           }
         }
