@@ -4,46 +4,46 @@
  * measure where the rig landed, read the folds (and which no switch covers),
  * and write — only when every check passed.
  */
-import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { cleanLine, cleanSummaryLine } from './clean.ts';
 import { shadeLimit } from './depthshade.ts';
-import { bodyLine, faceLine } from './face.ts';
 import { trackLabel } from './idle.ts';
-import { groupsReport } from './layout.ts';
 import type { Stance } from './legs.ts';
 import type { JointMap, Rest } from './map.ts';
 import { madeLine } from './outdir.ts';
 import { Refusal } from './problems.ts';
-import { PROVENANCE_FILE, provenanceText } from './provenance.ts';
+import { PROVENANCE_FILE } from './provenance.ts';
 import { reduceScale, SCALE_REDUCE, smoothTrunk, type Reduced, type ReduceRow } from './reduce.ts';
 import { reportRenderDomain, writeReport } from './report.ts';
-import { nodLine, type retarget, type ScaleBand, type ScaleFit } from './retarget.ts';
+import type { retarget, ScaleBand, ScaleFit } from './retarget.ts';
 import { buildInto, gate } from './rigc.ts';
 import { scalePairWarning } from './scalepair.ts';
 import { measureDepthScaleLanding, measureLanding, poseFrames } from './verify.ts';
-import { cameraLine } from './run-camera.ts';
+import { reductionBoundaries, supportBatches } from './run-boundaries.ts';
 import { reduceDenseTracks } from './run-dense.ts';
+import { describeFace, describeRun, describeSequence, runLog, segmentClause } from './run-diagnostics.ts';
 import { describeFeet, legBonesOf, shiftText, type StanceUnit } from './run-feet.ts';
 import { gateMotion } from './run-gate.ts';
 import { assertReportInputs, readRunInputs, unreadMotionHint, unreadMotionLine } from './run-inputs.ts';
 import { measureBuild } from './run-measure.ts';
 import { resolveDrawOrder } from './run-order.ts';
 import { resolvedOptions, writeOutputs } from './run-output.ts';
+import { assertRunPaths, checkGatedPaths, refreshBuildDirs } from './run-paths.ts';
 import { describeRetarget } from './run-readings.ts';
 import { readRender } from './run-render.ts';
+import { bodyReport, buildRecord, contactReport, feetReport, orderReport, stanceReport } from './run-report-fields.ts';
 import { indexTracks, reduceScaledTracks } from './run-scaled-tracks.ts';
 import { solvePose } from './run-solve.ts';
 import { formatStance } from './run-stance.ts';
 import { gateLine, summaryLines } from './run-summary.ts';
-import { ankleDriftLine, chainsText, describeReduction, footReduce, heldLine, holdParents, legTolerance, supportFrames, type AnkleDrift } from './run-tolerances.ts';
+import { ankleDriftLine, describeReduction, footReduce, heldLine, holdParents, legTolerance, supportFrames, type AnkleDrift } from './run-tolerances.ts';
 import { composeTracks } from './run-tracks.ts';
 import type { RetargetArgs, RunResult } from './run-types.ts';
 
 // Keep the command's original entry points explicit. Stage helpers stay internal.
 export { lineOf } from './problems.ts';
+export { segmentClause } from './run-diagnostics.ts';
 export { cameraLine } from './run-camera.ts';
 export {
   blendLines, floorLine, legScaleLine, legScaleNoClamp, openTravelLine, segmentLine,
@@ -63,21 +63,12 @@ export type { RetargetArgs, RunResult } from './run-types.ts';
 export function runRetarget(a: RetargetArgs, log: (line: string) => void): RunResult {
   if (a.depthShadeChains !== undefined && a.depthShade === undefined) throw new Refusal([{ code: 'DEPTH_SHADE_CHAINS', text: '--depth-shade-chains needs --depth-shade' }]);
   if (a.depthShade !== undefined) shadeLimit(a.depthShade);
-  const lines: string[] = [];
-  const output = a.output ?? 'default';
-  /** A line every mode prints: the run line, the summary lines, the `wrote` lines. */
-  const tell = (l: string) => {
-    lines.push(l);
-    log(l);
-  };
-  /** A line of the full output: default and --verbose print it; --summary does not. */
-  const say = (l: string) => {
-    if (output !== 'summary') tell(l);
-  };
+  const { lines, output, tell, say } = runLog(a, log);
   const inputs = readRunInputs(a);
+  assertRunPaths(inputs);
   const {
     report, makeDirs, input, base, fragment, rigSnapshot, mapSnapshot, poseSnapshot,
-    map, shadeSelection, seq, frames, layout, contactKeysSnapshot, shoulder, depthScale, times,
+    map, shadeSelection, seq, frames, shoulder, depthScale, contactKeysSnapshot,
   } = inputs;
   let { reduceOf } = inputs;
 
@@ -90,15 +81,11 @@ export function runRetarget(a: RetargetArgs, log: (line: string) => void): RunRe
     }
     const solved = solvePose(inputs, g0.build);
     const { rigc, rest, depthFeet, r } = solved;
-    tell(`rig-pose retarget: ${seq.frames.length} frame(s), ${r.animation.duration.toFixed(3)}s, onto "${input.name}" as "${a.name}" — ${r.animation.tracks.length} track(s); min-score ${a.minScore}, flip ${a.flip === 'off' ? 'off' : `${a.flip}°`}, short ${a.short}, bends ${a.bends} (tolerance ${a.bendTolerance}°)${a.legScale !== undefined && a.legScale !== 'off' ? `, leg-scale ${a.legScale[0]}–${a.legScale[1]}` : ''}${a.plantFeet === true ? ', plant-feet' : ''}${a.stance !== undefined && a.stance !== 'off' ? `, stance ${a.stance}` : ''}${a.raisedByHead === true ? ', raised-by-head' : ''}${a.carryIdle === true ? ', carry-idle' : ''}${a.merge !== undefined ? `, merge ${a.merge}` : ''}${a.clothTrackFile !== undefined ? `, cloth-track ${a.clothTrackFile}` : ''}${a.reduce !== undefined ? `, reduce ${a.reduce}°${chainsText(a.reduceChains)}${a.reduceHip !== undefined ? ` (hip ${a.reduceHip} units)` : ''}${a.reduceKeepPlanted === true ? ', planted legs kept dense' : ''}` : ''}`);
-    say(`  RIGC   rig-c ${rigc.version} (${rigc.entry}) gates and poses this run`);
+    describeRun(inputs, solved, tell, say);
     // #250: the gate was green without it, so nothing else would say the rig's own animations are not in --out.
     const unread = unreadMotionLine(a.rig, input.motion);
     if (unread !== null) tell(`  MOTION ${unread}`);
-    say(`  CLEAN  ${output === 'verbose' ? cleanLine(seq.cleaned!) : cleanSummaryLine(seq.cleaned!)}`);
-    if (a.smoothAlias !== undefined) say(`  SMOOTH --smooth is carried by clean; ignored (given ${a.smoothAlias}; this sequence was cleaned with legs ${seq.cleaned!.params.legs}, rest ${seq.cleaned!.params.rest})`);
-    if (seq.camera !== undefined) say(`  CAMERA ${cameraLine(seq.camera, times, seq.cameraSource)}`);
-    else if (a.plantFeet === true) say('  CAMERA none in the sequence: --plant-feet reads the picture as a fixed camera, so a zoom or a pan in the video moves the floor with it and the floor may step with the picture (tools/scan.py reads the camera, rig-c/pose#63)');
+    describeSequence(inputs, say);
     if (r.scale !== null) {
       const fit = r.scaleFit === null ? [] : scaleFitLines(r.scale.factor, r.scaleFit);
       say(`  SCALE  ${r.scale.factor.toFixed(5)} rig units per picture px (rig ${r.scale.rig.toFixed(2)} / pose median ${r.scale.pose.toFixed(2)})${r.scaleFit === null ? '' : `; ${segmentClause(r.scaleFit)}`}`);
@@ -107,13 +94,11 @@ export function runRetarget(a: RetargetArgs, log: (line: string) => void): RunRe
       if (pairWarning !== null) tell(`  ${pairWarning}`);
     }
     describeRetarget(inputs, r, output, say);
-    const { layers, drawOrder, layoutGroups, authoredOrder } = resolveDrawOrder(inputs, solved, say);
+    const order = resolveDrawOrder(inputs, solved, say);
+    const { layers, drawOrder } = order;
     describeFeet(r, seq, map, rest, say);
     if (r.stance !== null) for (const l of stanceLines(r.stance, r.times, r.feet === null || r.legStraight === null ? undefined : { legLength: r.feet.legLength, straight: r.legStraight, rigLeg: r.rigLeg })) say(`  STANCE ${l}`);
-    const nod = nodLine(r.headNod, r.nodSkipped, map.face?.pitch !== undefined);
-    if (nod !== null) say(`  NOD    ${nod}`);
-    if (r.face !== null) say(`  FACE   ${faceLine(r.face)}`);
-    if (r.body !== null) say(`  BODY   ${bodyLine(r.body)}`);
+    describeFace(inputs, r, say);
 
     // #320: a mapped bone above a planted or aimed chain --reduce names is held to that chain's tolerance when its own is looser.
     const held = reduceOf === null || a.reduceChains === undefined ? [] : holdParents(map, rest, new Set(r.targets.keys()), a.reduceChains, reduceOf, r.ankles === null ? [] : [r.ankles.bones.r, r.ankles.bones.l]);
@@ -139,17 +124,18 @@ export function runRetarget(a: RetargetArgs, log: (line: string) => void): RunRe
     const drift: AnkleDrift[] = [];
     // #251: with --reduce-keep-planted, each ankle is held apart on its support frames, which were kept dense.
     const support = a.reduce !== undefined && a.reduceKeepPlanted === true && r.feet !== null ? supportFrames(r.feet.supports) : undefined;
-    const landings = [...measureLanding(doc, a.name, map, r, posed, support), ...(depthScale === null || depthFeet === null ? [] : measureDepthScaleLanding(doc, a.name, r.times, depthScale, depthFeet))].map((l) => {
-      if (a.reduce === undefined || (depthFeet !== null && Object.values(depthFeet).some(f => l.bone.startsWith(`${f.bone}:`)))) return l;
+    const landings = measureLanding(doc, a.name, map, r, posed, support).map((l) => {
+      if (a.reduce === undefined) return l;
       // #283: a chain's own tolerance is added as the run's is; the sum is rounded only under a per-chain --reduce.
       if (l.kind === 'angle') return { ...l, tolerance: a.reduceChains === undefined ? l.tolerance + a.reduce : Number((l.tolerance + reduceOf!(l.bone)).toPrecision(12)) };
       if (l.kind === 'origin' && a.reduceHip !== undefined) return { ...l, tolerance: l.tolerance + a.reduceHip };
       if (l.kind !== 'foot') return l;
       const ankle = l.bone.replace(/:tip$/, '');
-      const by = footReduce(rest, r, ankle, a.reduce, a.reduceHip, a.reduceChains === undefined ? undefined : reduceOf!);
+      const prior = drift.find((d) => d.bone === l.bone);
+      const by = prior?.reduce ?? footReduce(rest, r, ankle, a.reduce, a.reduceHip, a.reduceChains === undefined ? undefined : reduceOf!);
       // #251: on its support frames every mapped bone from the hip down was kept at its target, so only the hip's tolerance moves it.
       const hip = a.reduceHip ?? 0;
-      if (!drift.some((d) => d.bone === l.bone)) {
+      if (prior === undefined) {
         const lb = legBonesOf(map);
         const side = lb?.r.ankle === ankle ? 'r' : lb?.l.ankle === ankle ? 'l' : null;
         const legs = (u: number) => (side === null || r.rigLeg === null ? null : u / r.rigLeg[side]);
@@ -160,6 +146,11 @@ export function runRetarget(a: RetargetArgs, log: (line: string) => void): RunRe
       }
       return { ...l, tolerance: l.tolerance + (l.on === 'support' ? hip : by) };
     });
+    // The dense depth tracks are appended after reduction. Their landings
+    // keep their own tolerances regardless of the spelling of a mapped bone.
+    if (depthScale !== null && depthFeet !== null) {
+      landings.push(...measureDepthScaleLanding(doc, a.name, r.times, depthScale, depthFeet));
+    }
     const { jitter, posture, feetReading, shear } = measureBuild(inputs, solved, tracks, gated, posed, landings, say);
     for (const x of shear) say(`  SHEAR  bone "${x.bone}": art sheared up to ${x.shear.toFixed(2)}° (frame ${x.frame}); world x axis ${x.x[0].toFixed(3)} … ${x.x[1].toFixed(3)}, y axis ${x.y[0].toFixed(3)} … ${x.y[1].toFixed(3)} of setup — a scaled bone, or one under it; a reading${shearRemedy(x, rest, shear)}`);
 
@@ -221,16 +212,7 @@ export function runRetarget(a: RetargetArgs, log: (line: string) => void): RunRe
                 ...(r.face.sets === undefined ? {} : { sets: r.face.sets }),
               },
             }),
-        body: r.body === null
-          ? null
-          : {
-              standing: r.body.standing,
-              read: { yaw: r.body.read.yaw, opening: r.body.read.opening },
-              over45: r.body.over45,
-              framesOver45: r.body.framesOver45,
-              ...(r.body.yaw === undefined ? {} : { yaw: { bone: r.body.yaw.bone, limits: r.body.yaw.limits, knee: r.body.yaw.knee, read: r.body.yaw.read, mapped: r.body.yaw.mapped, scale: r.body.yaw.scale, corr: r.body.yaw.corr } }),
-              ...(r.body.sets === undefined ? {} : { sets: r.body.sets }),
-            },
+        body: bodyReport(r.body),
         ...(depthScale === null || depthFeet === null ? {} : { depthScale: depthScale.map(({ values: _values, ...row }) => ({ ...row, bone: depthFeet[row.side].bone })) }),
         ...(shade === null ? {} : { depthShade: { k: a.depthShade, selection: shadeSelection, reconstruction, limbs: shade } }),
         legScale: r.legScale.map(({ scale: _scale, asked: _asked, picture: _picture, ...rest }) => rest),
@@ -240,17 +222,18 @@ export function runRetarget(a: RetargetArgs, log: (line: string) => void): RunRe
         ...(layers !== null ? { layers: layers.map((l, frame) => ({ frame, order: l.order, depth: l.depth })) } : {}),
         // Only with --draw-order depth (#304). A key's `t` here is its frame's time, the report's clock (#214); the
         // motion's key is written half a frame before it (#325).
-        ...(drawOrder !== null ? { drawOrder: { source: authoredOrder.swings.length === 0 ? 'depth' : a.drawOrder === 'depth' ? 'depth+authored' : 'authored', ...(authoredOrder.swings.length === 0 ? {} : { authored: authoredOrder.swings }), pairs: drawOrder.pairs, keys: drawOrder.keys.map((k) => ({ ...k, t: r.times[k.frame]! })), spans: drawOrder.spans, gaps: drawOrder.gaps ?? [], ...(layoutGroups !== null ? groupsReport(layout, layoutGroups) : {}) } } : {}),
+        ...(drawOrder === null ? {} : { drawOrder: orderReport(inputs, r, order) }),
         // Only with --contact-keys (#303).
-        ...(r.feet?.contactKeys !== undefined && contactKeysSnapshot !== null ? { contactKeys: { path: a.contactKeysFile, sha256: createHash('sha256').update(contactKeysSnapshot).digest('hex'), keys: r.feet.contactKeys.keys.length, from: r.feet.contactKeys.from, changed: r.feet.contactKeys.changed, kept: r.feet.contactKeys.kept, unreached: r.feet.contactKeys.unreached } } : {}),
-        stance: r.stance === null ? null : { tolerance: r.stance.tolerance, release: r.stance.release, minSeconds: r.stance.minSeconds, bounds: r.stance.bounds, ...(r.stance.range === undefined ? {} : { range: r.stance.range }), runs: r.stance.runs, over: r.stance.over },
-        feet: r.feet === null ? null : { planted: r.planted, legLength: r.feet.legLength, straight: r.legStraight, rigLeg: r.rigLeg, segments: r.segments, supports: r.feet.supports, jumps: r.feet.jumps, steps: r.feet.steps, changes: r.feet.changes, ...(r.feet.lowered === undefined ? {} : { lowered: r.feet.lowered }), ...(r.feet.tracked === undefined ? {} : { tracked: r.feet.tracked }), floor: r.floor?.y ?? null, shifts: r.floor?.shifts ?? [], blend: r.blendHold === null ? null : { bounds: r.blendHold.bounds, ...(r.blendHold.range === undefined ? {} : { range: r.blendHold.range }), runs: r.blendHold.runs, over: r.blendHold.over }, reading: feetReading, closure: r.closure },
+        ...(r.feet?.contactKeys !== undefined && contactKeysSnapshot !== null ? { contactKeys: contactReport(inputs, r) } : {}),
+        stance: stanceReport(r),
+        feet: feetReport(r, feetReading),
         shear,
         idleDropped: idle === null ? null : idle.dropped,
         idleKeptOut: idle === null ? null : idle.keptOut,
         merged: fragment.map((tr) => ({ track: trackLabel(tr, groups), keys: tr.keys.length })),
         reduce: reduced === null ? null : { tolerance: a.reduce, ...(a.reduceChains === undefined ? {} : { chains: a.reduceChains }), ...(held.length === 0 ? {} : { held }), ...(reduced.unsmoothed === undefined ? {} : { unsmoothed: reduced.unsmoothed }), hipTolerance: a.reduceHip ?? null, rows: reduced.rows, ankleDrift: drift },
       }, map, { frameTimes: r.times }, f.meshes !== null && doc.slots.length > 0 ? reportRenderDomain(JSON.parse(readFileSync(join(f.frames, '..', 'frames.json'), 'utf8')), a.name) : seamRead.frames === null ? null : reportRenderDomain(seamRead.frames, a.name), {rig:rigSnapshot.identity,map:mapSnapshot.identity,pose:poseSnapshot.identity});
+    checkGatedPaths(inputs, g1.build, doc.pages, f.frames);
     if (a.build !== undefined) {
       // Built again where it will live, not copied: rigc's page paths are relative to the build (#18).
       rmSync(a.build, { recursive: true, force: true });
@@ -263,17 +246,8 @@ export function runRetarget(a: RetargetArgs, log: (line: string) => void): RunRe
     if (a.build !== undefined) {
       // #270: what made the build, beside it — the inputs as given with the bytes' hashes (the ones just
       // re-checked), the versions, the options; `reference` only when the author gave one.
-      writeFileSync(join(a.build, PROVENANCE_FILE), provenanceText({
-        rigc: rigc.version,
-        rig: { path: a.rig, sha256: rigSnapshot.identity.sha256 },
-        map: { path: a.map, sha256: mapSnapshot.identity.sha256 },
-        sequence: { path: a.pose, sha256: poseSnapshot.identity.sha256, source: seq.source },
-        name: a.name,
-        options,
-        ...(reconstruction === null ? {} : { depthShade: reconstruction }),
-        ...(shoulder === null ? {} : { shoulderLift: shoulder.inputs }),
-        ...(a.reference === undefined ? {} : { reference: a.reference }),
-      }));
+      writeFileSync(join(a.build, PROVENANCE_FILE), buildRecord(inputs, rigc.version, options, reconstruction));
+      refreshBuildDirs(inputs);
       say(`  RECORD ${PROVENANCE_FILE} written beside the build (reference: ${a.reference ?? 'none given'})`);
     }
     for (const [dir, flags] of makeDirs) {
@@ -314,23 +288,15 @@ export function runRetarget(a: RetargetArgs, log: (line: string) => void): RunRe
  */
 function reduceTracks(r: ReturnType<typeof retarget>, map: JointMap, rest: Rest, tolerance: number, hipTolerance: number | undefined, keepPlanted: boolean, tolOf: (bone: string) => number = () => tolerance): Reduced {
   const n = r.times.length;
-  const keep = new Map<string, Set<number>>();
-  const add = (bone: string, ...frames: number[]) => {
-    const s = keep.get(bone) ?? new Set<number>();
-    for (const f of frames) if (f >= 0 && f < n) s.add(f);
-    keep.set(bone, s);
-  };
-  for (const sw of r.switches) {
-    for (const c of map.chains.filter((x) => sw.chains.includes(x.name))) for (const b of c.bones) add(b, sw.frames[0] - 1, sw.frames[0], sw.frames[1], sw.frames[1] + 1);
-  }
-  for (const x of [...r.flips, ...r.short, ...r.range]) add(x.bone, x.frames[0], x.frames[1]);
+  const { keep, add } = reductionBoundaries(r, map);
   const mapped = new Set(r.targets.keys());
   if (keepPlanted && r.feet !== null && r.ankles !== null) {
     for (const s of r.feet.supports) {
-      const frames = Array.from({ length: s.frames[1] - s.frames[0] + 1 }, (_, k) => s.frames[0] + k);
-      for (let b: string | null = r.ankles.bones[s.side]; b !== null; b = rest.get(b)!.parent) {
-        if (mapped.has(b)) add(b, ...frames);
-        if (b === r.origin?.bone) break;
+      for (const frames of supportBatches(s.frames)) {
+        for (let b: string | null = r.ankles.bones[s.side]; b !== null; b = rest.get(b)!.parent) {
+          if (mapped.has(b)) add(b, ...frames);
+          if (b === r.origin?.bone) break;
+        }
       }
     }
   }
@@ -386,12 +352,6 @@ const spanOf = (x: [number, number]) => (x[0] === x[1] ? `${x[0]}` : `${x[0]}–
 /** rig-c/pose#239: the report's `wrote` line — whether it was the default, and the mtime of the report it replaced. */
 export function reportLine(report: string, byDefault: boolean, previous: Date | null): string {
   return `  wrote ${report} — the run's report (rig-pose-report/1)${byDefault ? ', beside --out by default; name another path with --report' : ''}${previous === null ? '' : `; it replaced the report there last written ${previous.toISOString()}`}`;
-}
-
-/** The SCALE line's own clause (rig-c/pose#240): the median it divides by, against the segment at its longest. */
-export function segmentClause(f: ScaleFit): string {
-  const sg = f.segment;
-  return `the median is ${sg.ratio.toFixed(3)} of its 95th percentile ${sg.straight.toFixed(2)} — under 1, the median frame foreshortens ${sg.joints[0]} → ${sg.joints[1]} and the factor is ${(1 / sg.ratio).toFixed(3)}× the one at its longest`;
 }
 
 /**
