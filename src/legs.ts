@@ -59,9 +59,9 @@
  */
 import type { Rest } from './map.ts';
 import type { Posing, PathPose } from './legs-matrix.ts';
-import { restMatrix, mul, rot, scaleX, determinant, inv, apply, poseNoScale, DEG } from './legs-matrix.ts';
+import { restMatrix, mul, rot, scaleX, poseNoScale } from './legs-matrix.ts';
 import type {
-  Pt, M2, LegScale, ClampedScaleRun, Side, Feet, Step, SpeedSignal, Contact,
+  Pt, M2, LegScale, Side, Feet, Step, SpeedSignal, Contact,
   SupportSignal, Floor, BlendFrame, Closure, StanceLower, StancePosed,
   Stance, StanceState, StanceRun,
 } from './legs-model.ts';
@@ -70,14 +70,15 @@ import {
   PLANT_SWITCH, PLANT_SWITCH_SECONDS, PLANT_BLEND, STANCE_BOUNDS,
 } from './legs-model.ts';
 import { runs, rangeOf, hipStepOf } from './legs-floor.ts';
-import { sortedMedian } from './measurement-math.ts';
-import { Problems } from './problems.ts';
+import { Refusal } from './problems.ts';
 import { frontalSupports, liftSignals } from './legs-support-signals.ts';
 import { groundSpeeds, stepSpeeds } from './legs-ankle-speed.ts';
-import { loweredRuns, sideRuns, stanceHeights, trackedSides } from './legs-support-runs.ts';
+import { loweredRuns, sideRuns, stanceHeights } from './legs-support-runs.ts';
 import { closeHeights, cycleDrift } from './legs-loop.ts';
 import { fitStance } from './legs-stance-fit.ts';
-import { projectFigureScale } from './legs-figure-scale.ts';
+import { childFrame, solveLegKeys } from './legs-path-solve.ts';
+import { figureProjection, scaleRatios, scaleReading, stanceLengths } from './legs-lengths.ts';
+import { applyDrift, floorShifts, plantInputs } from './legs-plant.ts';
 
 export { closeHeights } from './legs-loop.ts';
 export { FROZEN_STEP_PX, FROZEN_MIN_FRAMES } from './legs-figure-scale.ts';
@@ -137,36 +138,21 @@ export function posePath(rest: Rest, path: readonly string[], posing: (b: string
     }
     const Wp0 = restMatrix(rest, p);
     const Wp = m.get(p)!;
-    const rp = rest.get(p)!;
-    const setupDet = determinant(Wp0);
-    if (!Number.isFinite(setupDet) || setupDet === 0) return `bone "${b}" has setup parent "${p}" with determinant ${setupDet}; the leg path needs a finite, nonzero determinant`;
-    const setupInverse = inv(Wp0);
-    const local = apply(setupInverse, [rb.worldX - rp.worldX, rb.worldY - rp.worldY]);
-    const po = origin.get(p)!;
-    const o = apply(Wp, local);
-    const at: Pt = [po[0] + o[0], po[1] + o[1]];
-    if (!at.every(Number.isFinite)) return `bone "${b}" has posed origin [${at}]; the leg path needs finite coordinates`;
-    origin.set(b, at);
-    const L0 = mul(setupInverse, W0);
+    const frame = childFrame(rest, b, rb, p, origin.get(p)!, Wp, Wp0, W0);
+    if (typeof frame === 'string') return frame;
+    origin.set(b, frame.at);
+    const { L0 } = frame;
     const under = scaledAbove.has(p);
     const noScale = rb.inherit === 'noScale' || rb.inherit === 'noScaleOrReflection' ? rb.inherit : null;
     let W: M2;
     if (pz === null) W = noScale !== null ? poseNoScale(Wp, Wp0, W0, noScale, 0, 1) : mul(Wp, L0);
     else if (!under) W = mul(mul(rot(pz.turn), W0), scaleX(s));
     else {
-      if (!pz.aimX) return `bone "${b}" is mapped under a scaled bone and aimed other than along its x axis; only an "x" aim is solved through a scaled parent`;
-      const posedDet = determinant(Wp);
-      if (!Number.isFinite(posedDet) || posedDet === 0) return `bone "${b}" has posed parent "${p}" with determinant ${posedDet}; the leg path needs a finite, nonzero determinant`;
-      const len0 = Math.hypot(W0[0], W0[2]);
-      const X: Pt = [s * len0 * Math.cos(pz.target / DEG), s * len0 * Math.sin(pz.target / DEG)];
-      const v = apply(inv(Wp), X);
-      const l0: Pt = [L0[0], L0[2]];
-      const k = (Math.atan2(v[1], v[0]) - Math.atan2(l0[1], l0[0])) * DEG;
-      // Under noScale / noScaleOrReflection (#153), rig-c normalises the direction carried through Wp to unit length, so the parent's scale is not inherited and the bone's own scalex is s directly.
-      const sk = noScale !== null ? s : Math.hypot(v[0], v[1]) / Math.hypot(l0[0], l0[1]);
-      if (!Number.isFinite(k) || !Number.isFinite(sk)) return `bone "${b}" solves to rotate ${k}° and x scale ${sk} under "${p}"; the leg path needs finite keys`;
+      const keys = solveLegKeys(b, p, pz, s, Wp, W0, L0, noScale !== null);
+      if (typeof keys === 'string') return keys;
+      const { rotate: k, scale: sk } = keys;
       W = noScale !== null ? poseNoScale(Wp, Wp0, W0, noScale, k, sk) : mul(mul(mul(Wp, rot(k)), L0), scaleX(sk));
-      solved.set(b, { rotate: k, scale: sk });
+      solved.set(b, keys);
     }
     if (!W.every(Number.isFinite)) return `bone "${b}" has posed world matrix [${W}]; the leg path needs finite components`;
     m.set(b, W);
@@ -177,43 +163,9 @@ export function posePath(rest: Rest, path: readonly string[], posing: (b: string
 
 /** One segment's scale per frame: picture length ÷ straight length (the larger of the two sides' 95th percentiles, #148, scaled per leg when setup leg lengths differ, #225), clamped; its asked scale without the clamp floor (#107); and the runs clamped with their asked values (#225). */
 export function legScaleOf(lengths: readonly number[], limits: [number, number], straight = percentile(lengths, STRAIGHT_PERCENTILE)): Omit<LegScale, 'chain' | 'bone' | 'joints'> {
-  const problems = new Problems();
-  if (lengths.length === 0) problems.add('LEGS_MAP', 'segment has 0 frames; scale needs at least one picture length');
-  if (!Number.isFinite(straight) || straight <= 0) problems.add('LEGS_MAP', `segment has straight length ${straight}px; scale needs a finite positive length`);
-  const invalid = lengths.findIndex((l) => !Number.isFinite(l) || l < 0);
-  if (invalid >= 0) problems.add('LEGS_MAP', `segment has length ${lengths[invalid]}px on frame ${invalid}; scale needs finite nonnegative lengths`);
-  problems.throwIfAny();
-  const ratio = lengths.map((l) => l / straight);
-  const overflow = ratio.findIndex((r) => !Number.isFinite(r));
-  if (overflow >= 0) {
-    problems.add('LEGS_MAP', `segment length ${lengths[overflow]}px divided by ${straight}px on frame ${overflow} gives ${ratio[overflow]}; scale needs a finite ratio`);
-    problems.throwIfAny();
-  }
+  const ratio = scaleRatios(lengths, limits, straight);
   const scale = ratio.map((r) => Math.min(Math.max(r, limits[0]), limits[1]));
-  const asked = ratio.map((r) => Math.min(r, limits[1]));
-  const sorted = [...ratio].sort((a, b) => a - b);
-  const median = sortedMedian(sorted);
-  const low = runs(ratio.map((r) => r < limits[0]));
-  const high = runs(ratio.map((r) => r > limits[1]));
-  const spanAsked = ([a, b]: [number, number]): { min: number; max: number } => {
-    const sub = ratio.slice(a, b + 1);
-    return { min: Math.min(...sub), max: Math.max(...sub) };
-  };
-  const clamped: ClampedScaleRun[] = [
-    ...low.map((frames) => ({ frames, limit: 'low' as const, asked: spanAsked(frames) })),
-    ...high.map((frames) => ({ frames, limit: 'high' as const, asked: spanAsked(frames) })),
-  ];
-  return {
-    straight,
-    ratio: { min: sorted[0]!, median, max: sorted[sorted.length - 1]! },
-    limits,
-    low,
-    high,
-    ...(clamped.length > 0 ? { clamped } : {}),
-    scale,
-    asked,
-    picture: ratio,
-  };
+  return scaleReading(ratio, straight, limits, scale);
 }
 
 /**
@@ -239,6 +191,9 @@ export function legScaleOf(lengths: readonly number[], limits: [number, number],
  * (`frontalOf`); `signal` says which signal decided each frame.
  */
 export function supportsOf(ankle: Record<Side, readonly Pt[]>, hip: Record<Side, readonly Pt[]>, times: readonly number[], secondsOf: (run: [number, number]) => number, inPlace = false, lowerAnkle = false): Feet {
+  for (let i = 0; i < ankle.r.length; i++) {
+    if (!Number.isFinite(times[i])) throw new Refusal([{ code: 'POSE_TIME', text: `support frame ${i} has time ${times[i]}; the rolling floor needs a finite time per frame` }]);
+  }
   return frontalOf(ankle, hip, heightSupportsOf(ankle, hip, times, secondsOf, inPlace, lowerAnkle));
 }
 
@@ -246,7 +201,9 @@ export function supportsOf(ankle: Record<Side, readonly Pt[]>, hip: Record<Side,
 function heightSupportsOf(ankle: Record<Side, readonly Pt[]>, hip: Record<Side, readonly Pt[]>, times: readonly number[], secondsOf: (run: [number, number]) => number, inPlace: boolean, lowerAnkle: boolean): Feet {
   if (inPlace || !lowerAnkle) return readSupports(ankle, hip, times, secondsOf, inPlace, false).feet;
   const { feet, released } = readSupports(ankle, hip, times, secondsOf, false, true);
-  const before = readSupports(ankle, hip, times, secondsOf, false, false).feet.support;
+  // #113 changes support eligibility only. Reuse the same measured legs and
+  // flights for the comparison, including the rolling floors and push-offs.
+  const before = chooseSupports(ankle, feet.legLength, feet.jumps, secondsOf, false, false).feet.support;
   const lowered = loweredRuns(feet, before, released);
   return { ...feet, lowered };
 }
@@ -255,11 +212,22 @@ function heightSupportsOf(ankle: Record<Side, readonly Pt[]>, hip: Record<Side, 
 function readSupports(ankle: Record<Side, readonly Pt[]>, hip: Record<Side, readonly Pt[]>, times: readonly number[], secondsOf: (run: [number, number]) => number, inPlace: boolean, lowerAnkle: boolean): { feet: Feet; released: number[] } {
   const n = ankle.r.length;
   const { legLength, mean, midY, up, raisedHeel, lifted } = liftSignals(ankle, hip, times, n);
+  if (!Number.isFinite(mean)) {
+    throw new Refusal([{ code: 'LEGS_MAP', text: `mean leg length ${mean}px from right ${legLength.r}px and left ${legLength.l}px; support needs a finite mean` }]);
+  }
+  const bad = midY.findIndex(y => !Number.isFinite(y));
+  if (bad >= 0) throw new Refusal([{ code: 'LEGS_MAP', text: `mid-hip y is ${midY[bad]}px on frame ${bad}; support needs finite heights` }]);
   // #142: a run's push-off lifts the ankles off the floor while mid_hip is already rising from its
   // crouch bottom; a jump starts at the first immediately preceding frame where both ankles are above
   // their rolling floors and mid_hip is rising, so the support span ends at its ankle's push-off.
   const jumps = runs(lifted).filter(([a, b]) => b - a + 1 >= JUMP_FRAMES && !raisedHeel(a, b));
   for (const j of jumps) while (j[0] > 1 && up[0]![j[0] - 1] && up[1]![j[0] - 1] && midY[j[0] - 1]! < midY[j[0] - 2]!) j[0]--;
+  return chooseSupports(ankle, legLength, jumps, secondsOf, inPlace, lowerAnkle);
+}
+
+function chooseSupports(ankle: Record<Side, readonly Pt[]>, legLength: Feet['legLength'], jumps: Feet['jumps'], secondsOf: (run: [number, number]) => number, inPlace: boolean, lowerAnkle: boolean): { feet: Feet; released: number[] } {
+  const n = ankle.r.length;
+  const mean = (legLength.r + legLength.l) / 2;
   const jump = new Array<boolean>(n).fill(false);
   for (const [a, b] of jumps) for (let i = a; i <= b; i++) jump[i] = true;
   const { moving, still } = stepSpeeds(ankle, legLength, inPlace);
@@ -366,6 +334,22 @@ function readSupports(ankle: Record<Side, readonly Pt[]>, hip: Record<Side, read
 export function speedSignalOf(ankle: Record<Side, readonly Pt[]>, feet: Pick<Feet, 'legLength' | 'jumps'>): SpeedSignal {
   const n = ankle.r.length;
   const { jump, ground, withGround, mean, aloft } = groundSpeeds(ankle, feet, n);
+  // Percentile drops non-finite samples. Check the same non-jump steps as
+  // groundSpeeds, then the interpolated median, before classifying contact.
+  for (const s of SIDES) {
+    for (let i = 1; i < n; i++) {
+      if (jump[i] || jump[i - 1]) continue;
+      const from = ankle[s][i - 1]![1];
+      const to = ankle[s][i]![1];
+      const step = to - from;
+      if (!Number.isFinite(step)) {
+        throw new Refusal([{ code: 'LEGS_MAP', text: `ground step for side "${s}" into frame ${i} is ${step}px (${from} → ${to}); support needs finite vertical steps` }]);
+      }
+    }
+    if (!Number.isFinite(ground[s])) {
+      throw new Refusal([{ code: 'LEGS_MAP', text: `ground speed for side "${s}" is ${ground[s]}px per frame; support needs a finite median vertical step` }]);
+    }
+  }
   const down = (s: Side, i: number) => (withGround(s, i) || withGround(s, i + 1)) && !aloft(s, i);
   const contact: Contact[] = [];
   const contradict: number[] = [];
@@ -381,7 +365,7 @@ export function speedSignalOf(ankle: Record<Side, readonly Pt[]>, feet: Pick<Fee
     contact.push(r && l ? 'both' : r ? 'r' : l ? 'l' : null);
     const gap = ankle.l[i]![1] - ankle.r[i]![1];
     const lower: Side | null = Math.abs(gap) < PLANT_SWITCH * mean ? null : gap > 0 ? 'l' : 'r';
-    if (lower !== null && !down(lower, i) && down(lower === 'r' ? 'l' : 'r', i)) contradict.push(i);
+    if (lower !== null && (lower === 'r' ? !r && l : !l && r)) contradict.push(i);
   }
   return { ground, contact, contradict, read };
 }
@@ -453,11 +437,6 @@ function frontalOf(ankle: Record<Side, readonly Pt[]>, hip: Record<Side, readonl
   return { legLength: feet.legLength, support, supports, jumps: feet.jumps, steps: [], changes, signal: signal(by) };
 }
 
-let trackFn: ((i: number, s: Side) => number) | undefined;
-
-/** rig-c/pose#285: `plantHip`'s `held`, read by `placeHip` as `trackFn` is. */
-let heldFn: ((i: number, s: Side, at: number) => Pt) | undefined;
-
 /**
  * The hip's world origin on every frame, from the supporting foot (header),
  * with every support span on one floor (rig-c/pose#85). `offset(i, side)` is
@@ -500,23 +479,18 @@ let heldFn: ((i: number, s: Side, at: number) => Pt) | undefined;
  * over the cycles is closed (`closeHeights`) before the floor is read from them.
  */
 export function plantHip(feet: Feet, offset: (i: number, s: Side) => Pt, travel: (i: number) => Pt, start: Pt, floor?: number, follow?: (i: number, s: Side) => number, track?: (i: number, s: Side) => number, held?: (i: number, s: Side, at: number) => Pt): { hip: Pt[]; floor: Floor | null; blends: BlendFrame[]; closure: Closure | null } {
-  trackFn = track;
-  heldFn = held;
-  try {
-    const picture = placeHip(feet, offset, travel, start, null, follow);
-    const read = feet.supports.map((sp) => picture.anchors.get(sp.frames[0]));
-    if (read.length === 0) return { hip: picture.hip, floor: null, blends: picture.blends, closure: null };
-    if (read.some((h) => h === undefined)) throw new Error('plantHip: a support span starts on a frame no plant started on');
-    const heights = follow === undefined ? (read as number[]) : closeHeights(read as number[], feet.supports);
-    const y = floor ?? percentile(heights, 0.5);
-    const shifts = feet.supports.map((sp, k) => ({ side: sp.side, frames: [sp.frames[0], sp.frames[1]] as [number, number], shift: y - heights[k]! }));
-    const placed = placeHip(feet, offset, travel, start, y, follow);
-    const closure = follow === undefined ? null : closeLoop(placed.hip, feet.supports);
-    return { hip: placed.hip, floor: { y, given: floor !== undefined, shifts }, blends: placed.blends, closure };
-  } finally {
-    trackFn = undefined;
-    heldFn = undefined;
-  }
+  const placeHip = placeHipPass.bind(null, plantInputs(feet, track, held));
+  const picture = placeHip(feet, offset, travel, start, null, follow);
+  const read = feet.supports.map((sp) => picture.anchors.get(sp.frames[0]));
+  if (read.length === 0) return { hip: picture.hip, floor: null, blends: picture.blends, closure: null };
+  const missing = read.indexOf(undefined);
+  if (missing >= 0) throw new Refusal([{ code: 'LEGS_MAP', text: `support on frame ${feet.supports[missing]!.frames[0]} has no plant; each support must start at a plant` }]);
+  const heights = follow === undefined ? (read as number[]) : closeHeights(read as number[], feet.supports);
+  const y = floor ?? percentile(heights, 0.5);
+  const shifts = floorShifts(feet, heights, y);
+  const placed = placeHip(feet, offset, travel, start, y, follow);
+  const closure = follow === undefined ? null : closeLoop(placed.hip, feet.supports);
+  return { hip: placed.hip, floor: { y, given: floor !== undefined, shifts }, blends: placed.blends, closure };
 }
 
 /**
@@ -530,14 +504,14 @@ export function plantHip(feet: Feet, offset: (i: number, s: Side) => Pt, travel:
  */
 export function closeLoop(hip: Pt[], supports?: Feet['supports']): Closure {
   const n = hip.length;
+  const hole = hip.findIndex(point => point === undefined);
+  if (hole >= 0) throw new Refusal([{ code: 'LEGS_MAP', text: `missing hip on frame ${hole}; loop closure needs a point per frame` }]);
   if (n <= 1) return { drift: 0, frames: n };
   let perFrame = (hip[n - 1]![0] - hip[0]![0]) / (n - 1);
   if (supports !== undefined && supports.length > 0) {
     perFrame = cycleDrift(hip, supports, n, perFrame);
   }
-  const drift = perFrame * (n - 1);
-  for (let i = 0; i < n; i++) hip[i]![0] -= perFrame * i;
-  return { drift, frames: n };
+  return applyDrift(hip, perFrame);
 }
 
 /**
@@ -545,20 +519,18 @@ export function closeLoop(hip: Pt[], supports?: Feet['supports']): Closure {
  * picture puts it (`floorY` null) or at world y `floorY`; and each plant's
  * picture anchor y, by the frame its support span starts on.
  */
-function placeHip(feet: Feet, offset: (i: number, s: Side) => Pt, travel: (i: number) => Pt, start: Pt, floorY: number | null, follow?: (i: number, s: Side) => number): { hip: Pt[]; anchors: Map<number, number>; blends: BlendFrame[] } {
+function placeHipPass({ track, held, tracked }: ReturnType<typeof plantInputs>, feet: Feet, offset: (i: number, s: Side) => Pt, travel: (i: number) => Pt, start: Pt, floorY: number | null, follow?: (i: number, s: Side) => number): { hip: Pt[]; anchors: Map<number, number>; blends: BlendFrame[] } {
   const n = feet.support.length;
   const hip: Pt[] = [];
   const anchors = new Map<number, number>();
   const blends: BlendFrame[] = [];
-  const tracked = trackedSides(feet, n);
-  const trkX = trackFn ?? follow;
+  const trkX = track ?? follow;
   /** How the hip is derived on a frame: held over a foot's anchor, tracking the lower foot on the floor (#119), or carried by the pose's travel from a frame's hip (and for a jump against `floorY`, carried so the landing frame meets the floor and frames inside the flight never go below it, #103). */
   type Mode =
     | { kind: 'plant'; side: Side; anchor: Pt; from: number }
     | { kind: 'track'; side: Side; anchor: Pt; from: number; at: Pt }
     | { kind: 'travel'; from: number; at: Pt; end?: number; land?: number; carry?: number };
   /** #285: a plant's ankle on frame i — past its span (the hand-over frame, the blend after it), posed with its leg as on its last supporting frame. */
-  const held = heldFn;
   const plantOffset = (side: Side, i: number, from: number): Pt => {
     if (held === undefined || (feet.support[i] ?? null) === side) return offset(i, side);
     let last = i;
@@ -680,6 +652,10 @@ function placeHip(feet: Feet, offset: (i: number, s: Side) => Pt, travel: (i: nu
       from = null;
       hip.push(to);
     }
+    const point = hip[i]!;
+    if (!Number.isFinite(point[0]) || !Number.isFinite(point[1])) {
+      throw new Refusal([{ code: 'LEGS_MAP', text: `hip [${point}] on frame ${i}; placement needs finite coordinates` }]);
+    }
   }
   return { hip, anchors, blends };
 }
@@ -688,7 +664,7 @@ function placeHip(feet: Feet, offset: (i: number, s: Side) => Pt, travel: (i: nu
 export const FIGURE_SCALE_STEP = 0.01;
 
 export function figureScaleOf(raw: readonly number[], maxStep = FIGURE_SCALE_STEP): number[] {
-  return projectFigureScale(raw, maxStep);
+  return figureProjection(raw, maxStep);
 }
 
 /**
@@ -702,17 +678,23 @@ export function figureScaleOf(raw: readonly number[], maxStep = FIGURE_SCALE_STE
 export function stanceRangeOf(ankle: Record<Side, readonly Pt[]>, hip: Record<Side, readonly Pt[]>, inPlace = false, figureScale?: readonly number[]): StanceLower {
   const out = {} as Record<Side, number[]>;
   const n = ankle.r.length;
+  const raw = stanceLengths(ankle, hip);
   const scale = !inPlace && n > 25
-    ? (figureScale ?? figureScaleOf(ankle.r.map((ar, i) => Math.max(
-        Math.hypot(ar[0] - hip.r[i]![0], ar[1] - hip.r[i]![1]),
-        Math.hypot(ankle.l[i]![0] - hip.l[i]![0], ankle.l[i]![1] - hip.l[i]![1]),
-      ))))
+    ? (figureScale ?? figureScaleOf(raw.r.map((r, i) => Math.max(r, raw.l[i]!))))
     : null;
   for (const s of SIDES) {
-    const raw = ankle[s].map((a, i) => Math.hypot(a[0] - hip[s][i]![0], a[1] - hip[s][i]![1]));
-    const len = scale !== null ? raw.map((l, i) => (scale[i]! > 1e-6 ? l / scale[i]! : l)) : raw;
+    const len = raw[s];
+    if (scale !== null) {
+      for (let i = 0; i < n; i++) {
+        const factor = scale[i]!;
+        if (factor > 1e-6) len[i] /= factor;
+        if (!Number.isFinite(factor) || !Number.isFinite(len[i])) {
+          throw new Refusal([{ code: 'LEGS_MAP', text: `side "${s}" on frame ${i} has length ${len[i]}px at figure scale ${factor}; stance needs finite values` }]);
+        }
+      }
+    }
     const straight = percentile(len, STRAIGHT_PERCENTILE);
-    out[s] = len.map((l) => (straight > 1e-9 && Number.isFinite(l) ? Math.min(STANCE_BOUNDS[0], l / straight) : STANCE_BOUNDS[0]));
+    out[s] = len.map((l) => (straight > 1e-9 ? Math.min(STANCE_BOUNDS[0], l / straight) : STANCE_BOUNDS[0]));
   }
   return out;
 }
