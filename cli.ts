@@ -414,7 +414,7 @@ function parseFlags(argv: string[], flags: readonly string[], switches: readonly
     const flag = Object.hasOwn(aliases, name) ? aliases[name]! : name;
     if (!flags.includes(flag)) throw new Usage(`unknown flag ${a}; the flags are ${[...flags, ...Object.keys(aliases), ...switches].map((f) => `--${f}`).join(', ')}`);
     const v = argv[++i];
-    if (v === undefined || v === '' || v.startsWith('--')) throw new Usage(`${a} needs a value`);
+    if (v === undefined || (v === '' && flag !== 'depth-shade') || v.startsWith('--')) throw new Usage(`${a} needs a value`);
     const before = spelled.get(flag);
     if (before === a || before === null) throw new Usage(`${a} is given twice`);
     if (before !== undefined) {
