@@ -1,10 +1,18 @@
 import type { Pt } from './cloth-types.ts';
 import { Refusal } from './problems.ts';
-import type { Plate } from '@rig-c/core/plate';
-import { median } from './compare.ts';
+
+export { measureSkirtPlate } from './cloth-geometry-plate.ts';
+
+function checkPoint(p: Pt | undefined, where: string, i: number, triangle?: number): void {
+  if (Array.isArray(p) && p.length === 2 && Object.hasOwn(p, 0) && Object.hasOwn(p, 1)
+      && Number.isFinite(p[0]) && Number.isFinite(p[1])) return;
+  const name = triangle === undefined ? `vertex ${i}` : `triangle ${triangle} vertex ${i}`;
+  const value = Array.isArray(p) ? `(${Object.hasOwn(p, 0) ? p[0] : 'missing'}, ${Object.hasOwn(p, 1) ? p[1] : 'missing'})` : 'missing';
+  throw new Refusal([{ code: 'CLOTH_GEOMETRY', text: `${where}: ${name} is ${value}; required finite coordinates [x, y]` }]);
+}
 
 /** Clip triangle `(a, b, c)` (already in y-down coordinates) to the half-plane `y >= yMid` (`half = 'lower'`) or `y <= yMid` (`half = 'upper'`). */
-function clipTriBand(a: Pt, b: Pt, c: Pt, yMid: number, half: 'lower' | 'upper' = 'lower'): Pt[] {
+function clipTriBand(a: Pt, b: Pt, c: Pt, yMid: number, half: 'lower' | 'upper', where: string, triangle: number): Pt[] {
   // The clipper emits the next vertex on each inside edge, in b, c, a order.
   const inA = half === 'lower' ? a[1] >= yMid : a[1] <= yMid;
   const inB = half === 'lower' ? b[1] >= yMid : b[1] <= yMid;
@@ -21,14 +29,16 @@ function clipTriBand(a: Pt, b: Pt, c: Pt, yMid: number, half: 'lower' | 'upper' 
     const qIn = inside(q[1]);
     if (pIn && qIn) {
       out.push(q);
-    } else if (pIn && !qIn) {
+    } else if (pIn !== qIn) {
+      // Crossing endpoints have distinct y values. An infinite difference
+      // would make a finite numerator look like a crossing at the first end.
       const dy = q[1] - p[1];
-      const u = dy === 0 ? 0 : (yMid - p[1]) / dy;
+      if (!Number.isFinite(dy)) {
+        throw new Refusal([{ code: 'CLOTH_GEOMETRY', text: `${where}: triangle ${triangle} edge ${k} height difference is ${dy}; required a finite crossing` }]);
+      }
+      const u = (yMid - p[1]) / dy;
       out.push([p[0] + u * (q[0] - p[0]), yMid]);
-    } else if (!pIn && qIn) {
-      const dy = q[1] - p[1];
-      const u = dy === 0 ? 0 : (yMid - p[1]) / dy;
-      out.push([p[0] + u * (q[0] - p[0]), yMid], q);
+      if (qIn) out.push(q);
     }
   }
   return out;
@@ -53,10 +63,9 @@ export function measureSkirtTriangles(
   if (vertices.length === 0) return null;
   let skirtTop = Infinity;
   let skirtBottom = -Infinity;
-  for (const [i, [x, y]] of vertices.entries()) {
-    if (!Number.isFinite(x) || !Number.isFinite(y)) {
-      throw new Refusal([{ code: 'CLOTH_GEOMETRY', text: `${where}: vertex ${i} is (${x}, ${y}); required finite coordinates` }]);
-    }
+  for (let i = 0; i < vertices.length; i++) {
+    checkPoint(Object.hasOwn(vertices, i) ? vertices[i] : undefined, where, i);
+    const y = vertices[i]![1];
     if (y < skirtTop) skirtTop = y;
     if (y > skirtBottom) skirtBottom = y;
   }
@@ -67,11 +76,18 @@ export function measureSkirtTriangles(
   let bandMx2 = 0;
   const bandPts: Pt[] = [];
   for (const p of vertices) if (half === 'lower' ? p[1] >= yMid : p[1] <= yMid) bandPts.push(p);
-  for (const [a, b, c] of triangles) {
+  for (let i = 0; i < triangles.length; i++) {
+    const tri = Object.hasOwn(triangles, i) ? triangles[i] : undefined;
+    const count = Array.isArray(tri) ? tri.length : 0;
+    if (tri === undefined || count !== 3) {
+      throw new Refusal([{ code: 'CLOTH_GEOMETRY', text: `${where}: triangle ${i} has ${count} vertices; required three points` }]);
+    }
+    for (let k = 0; k < 3; k++) checkPoint(Object.hasOwn(tri, k) ? tri[k] : undefined, where, k, i);
+    const [a, b, c] = tri;
     const m = triMomentX(a, b, c);
     totalArea2 += m.area2;
     totalMx2 += m.mx2;
-    const clipped = clipTriBand(a, b, c, yMid, half);
+    const clipped = clipTriBand(a, b, c, yMid, half, where, i);
     for (const p of clipped) bandPts.push(p);
     for (let k = 1; k + 1 < clipped.length; k++) {
       const bm = triMomentX(clipped[0]!, clipped[k]!, clipped[k + 1]!);
@@ -103,93 +119,4 @@ export function measureSkirtTriangles(
     }
   }
   return reading;
-}
-
-/**
- * Measure the skirt envelope and centroids from a raster PNG plate (`alpha >= alphaMin`, y down).
- * On an opaque uniform background (where the border's median alpha is `>= alphaMin`, such as `rigc render --slot`'s
- * `[232, 232, 232, 255]`), `alphaMin` also serves as the RGB colour-distance threshold against the border median.
- */
-export function measureSkirtPlate(
-  plate: Plate,
-  alphaMin: number,
-  half: 'lower' | 'upper' = 'lower',
-): { skirtTop: number; skirtBottom: number; skirtCx: number; hemL: number; hemR: number; hemLY: number; hemRY: number; hemBandCx: number } | null {
-  const { width, height, data } = plate;
-  // Detect whether the plate has a transparent background or an opaque uniform background (such as `rigc render --slot`'s [232, 232, 232, 255]):
-  const borderAlphas: number[] = [];
-  const borderR: number[] = [];
-  const borderG: number[] = [];
-  const borderB: number[] = [];
-  const pushBorder = (x: number, y: number) => {
-    const idx = (y * width + x) * 4;
-    borderR.push(data[idx]!);
-    borderG.push(data[idx + 1]!);
-    borderB.push(data[idx + 2]!);
-    borderAlphas.push(data[idx + 3]!);
-  };
-  for (let x = 0; x < width; x++) {
-    pushBorder(x, 0);
-    if (height > 1) pushBorder(x, height - 1);
-  }
-  for (let y = 1; y < height - 1; y++) {
-    pushBorder(0, y);
-    if (width > 1) pushBorder(width - 1, y);
-  }
-  const opaqueBg = borderAlphas.length > 0 && median(borderAlphas) >= alphaMin;
-  const bgR = opaqueBg ? median(borderR) : 0;
-  const bgG = opaqueBg ? median(borderG) : 0;
-  const bgB = opaqueBg ? median(borderB) : 0;
-  const pixelWeight = (x: number, y: number): number => {
-    const idx = (y * width + x) * 4;
-    const a = data[idx + 3]!;
-    if (a < alphaMin) return 0;
-    if (!opaqueBg) return a;
-    const diff = Math.max(Math.abs(data[idx]! - bgR), Math.abs(data[idx + 1]! - bgG), Math.abs(data[idx + 2]! - bgB));
-    return diff >= alphaMin ? a : 0;
-  };
-
-  let skirtTop = Infinity;
-  let skirtBottom = -Infinity;
-  let totalWeight = 0;
-  let totalWx = 0;
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      const w = pixelWeight(x, y);
-      if (w === 0) continue;
-      if (y < skirtTop) skirtTop = y;
-      if (y > skirtBottom) skirtBottom = y;
-      totalWeight += w;
-      totalWx += w * x;
-    }
-  }
-  if (totalWeight === 0) return null;
-  const yMid = skirtTop + 0.5 * (skirtBottom - skirtTop);
-  const yStart = half === 'lower' ? Math.max(0, Math.ceil(yMid - 1e-9)) : skirtTop;
-  const yEnd = half === 'lower' ? skirtBottom : Math.min(height - 1, Math.floor(yMid + 1e-9));
-  let hemL = Infinity;
-  let hemR = -Infinity;
-  let hemLY = yStart;
-  let hemRY = yStart;
-  let bandWeight = 0;
-  let bandWx = 0;
-  for (let y = yStart; y <= yEnd; y++) {
-    for (let x = 0; x < width; x++) {
-      const w = pixelWeight(x, y);
-      if (w === 0) continue;
-      bandWeight += w;
-      bandWx += w * x;
-      if (x < hemL || (x === hemL && y > hemLY)) {
-        hemL = x;
-        hemLY = y;
-      }
-      if (x > hemR || (x === hemR && y > hemRY)) {
-        hemR = x;
-        hemRY = y;
-      }
-    }
-  }
-  const skirtCx = totalWx / totalWeight;
-  const hemBandCx = bandWeight > 0 ? bandWx / bandWeight : 0.5 * (hemL + hemR);
-  return { skirtTop, skirtBottom, skirtCx, hemL, hemR, hemLY, hemRY, hemBandCx };
 }

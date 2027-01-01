@@ -258,7 +258,7 @@ const refHip: Array<Pt | null> = (() => {
 })();
 
 const paths = { windows, refHip, rigHip, refWidth, rigWidth, refLeg, rigLeg };
-const bands = measureBands(paths, n, report.feet, rigLegSide, tip);
+const bands = readMeasurementInput('pelvis.ts', () => measureBands(paths, n, report.feet, rigLegSide, tip));
 
 const result = { build, options: report.options, reference: { hipWidth: refWidth, legLength: refLeg }, rig: { hipWidth: rigWidth, legLength: rigLeg, legLengthSide: rigLegSide }, bands };
 const f3 = (x: number | null) => (x === null || !Number.isFinite(x) ? '—' : x.toFixed(3));

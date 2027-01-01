@@ -40,6 +40,7 @@ export function measureBands(
   return windows.map(([a, b]): Band => {
     const idx = Array.from({ length: b - a + 1 }, (_, k) => a + k);
     const ry = idx.flatMap((i) => (refHip[i] ? [refHip[i]![1]] : []));
+    if (ry.length === 0) throw new Error(`window ${a}–${b} has no reference hip positions, expected at least one frame with both hips`);
     const rx = idx.flatMap((i) => (refHip[i] ? [refHip[i]![0]] : []));
     const gy = idx.map((i) => rigHip[i]![1]);
     const gx = idx.map((i) => rigHip[i]![0]);

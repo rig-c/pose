@@ -2,79 +2,12 @@
 import type { CompiledDocument, RawBone } from '@rig-c/core/core';
 import { partBone, pointAt, pointParts, type JointMap, type Rest } from './map.ts';
 import type { Joint, PoseSequence } from './pose.ts';
-import { personTrack } from './pose.ts';
-import { isObject, parseJson, Problems, Refusal, refuseUnknownKeys, type Problem } from './problems.ts';
+import { Problems, type Problem } from './problems.ts';
+import { checkShoulderConfig, fail, finite, pt, SHOULDER_JOINTS, type Points, type Pt, type Sampling, type ShoulderConfig, type States } from './shoulderlift-config.ts';
+import { shoulderTrack } from './shoulderlift-input.ts';
 
-export const SHOULDER_LIFT_SPEC = 'rig-pose-shoulder-lift/1';
-export const SHOULDER_JOINTS = ['r_shoulder', 'l_shoulder', 'r_hip', 'l_hip', 'r_ear', 'l_ear'] as const;
-type Name = typeof SHOULDER_JOINTS[number];
-type Pt = [number, number];
-type Points = Record<Name, Pt>;
-type States = Record<Name, 'observed' | 'inferred'>;
-interface Sampling { resolutionPx: number; pointErrorPx: number }
-interface Calibration { value: number; absoluteError: number; source: string }
-export interface ShoulderConfig {
-  spec: typeof SHOULDER_LIFT_SPEC;
-  sequenceSHA256: string;
-  rigSHA256: string;
-  person: string;
-  camera: { mode: 'fixed' | 'normalised'; domain: string; source: string; residualPx: number };
-  sampling: Sampling;
-  rest: Sampling & { sequence: { path: string; sha256: string }; person: string; frames: number[]; armsDown: true };
-  painting: Sampling & { path: string; sha256: string; width: number; height: number; armsDown: true; points: Points };
-  calibration: { cameraToPainting: Calibration; paintingToRig: Calibration };
-  target: { bone: string; shoulders: { r: string; l: string }; hips: { r: string; l: string }; ears: { r: string; l: string }; idle: 'add' };
-}
-const code = 'SHOULDER_LIFT_CONFIG';
-const finite = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n);
-const text = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0;
-const pt = (v: unknown): v is Pt => Array.isArray(v) && v.length === 2 && v.every(finite);
-const fail = (kind: string, message: string): never => { throw new Refusal([{ code: `SHOULDER_LIFT_${kind}`, text: `unknown — ${message}` }]); };
+export { readShoulderConfig, SHOULDER_JOINTS, SHOULDER_LIFT_SPEC, type ShoulderConfig } from './shoulderlift-config.ts';
 
-/** Every object is closed. A missing numeric bound is not a zero bound. */
-export function readShoulderConfig(source: string, where: string): ShoulderConfig {
-  let d: unknown;
-  try { d = parseJson(source, where, code); } catch (e) { return fail('CONFIG', `${where}: ${String(e)}`); }
-  const p = new Problems();
-  const obj = (v: unknown, path: string, keys: string[]): Record<string, unknown> => {
-    if (!isObject(v)) { p.add(code, `unknown — ${where} ${path}: expected object with ${keys.join(', ')}`); return {}; }
-    refuseUnknownKeys(p, code, `${where} ${path}`, v, keys);
-    for (const k of keys) if (!(k in v)) p.add(code, `unknown — ${where} ${path}.${k}: required field missing`);
-    return v;
-  };
-  const str = (v: unknown, at: string) => { if (!text(v)) p.add(code, `unknown — ${where} ${at}: expected nonempty supplied string`); };
-  const num = (v: unknown, at: string, positive = false) => { if (!finite(v) || (positive ? v <= 0 : v < 0)) p.add(code, `unknown — ${where} ${at}: expected finite ${positive ? 'positive' : 'nonnegative'} number, found ${String(v)}`); };
-  const hash = (v: unknown, at: string) => { if (typeof v !== 'string' || !/^[a-f0-9]{64}$/.test(v)) p.add(code, `unknown — ${where} ${at}: expected supplied SHA-256`); };
-  const sample = (v: Record<string, unknown>, at: string) => { num(v.resolutionPx, `${at}.resolutionPx`, true); num(v.pointErrorPx, `${at}.pointErrorPx`); };
-  const root = obj(d, '', ['spec', 'sequenceSHA256', 'rigSHA256', 'person', 'camera', 'sampling', 'rest', 'painting', 'calibration', 'target']);
-  if (root.spec !== SHOULDER_LIFT_SPEC) p.add(code, `unknown — ${where} spec: expected ${SHOULDER_LIFT_SPEC}, found ${String(root.spec)}`);
-  hash(root.sequenceSHA256, 'sequenceSHA256'); hash(root.rigSHA256, 'rigSHA256'); str(root.person, 'person');
-  const camera = obj(root.camera, 'camera', ['mode', 'domain', 'source', 'residualPx']);
-  if (camera.mode !== 'fixed' && camera.mode !== 'normalised') p.add(code, `unknown — ${where} camera.mode: expected fixed or normalised`);
-  str(camera.domain, 'camera.domain'); str(camera.source, 'camera.source'); num(camera.residualPx, 'camera.residualPx');
-  sample(obj(root.sampling, 'sampling', ['resolutionPx', 'pointErrorPx']), 'sampling');
-  const rest = obj(root.rest, 'rest', ['sequence', 'person', 'frames', 'armsDown', 'resolutionPx', 'pointErrorPx']);
-  sample(rest, 'rest'); str(rest.person, 'rest.person');
-  const ri = obj(rest.sequence, 'rest.sequence', ['path', 'sha256']); str(ri.path, 'rest.sequence.path'); hash(ri.sha256, 'rest.sequence.sha256');
-  if (rest.armsDown !== true) p.add(code, `unknown — ${where} rest.armsDown: explicit true declaration required`);
-  if (!Array.isArray(rest.frames) || rest.frames.length === 0 || rest.frames.some((v, i, a) => !Number.isSafeInteger(v) || v < 0 || (i > 0 && v <= a[i - 1]))) p.add(code, `unknown — ${where} rest.frames: expected nonempty strictly increasing nonnegative integer sample indices`);
-  const painting = obj(root.painting, 'painting', ['path', 'sha256', 'width', 'height', 'armsDown', 'points', 'resolutionPx', 'pointErrorPx']);
-  sample(painting, 'painting'); str(painting.path, 'painting.path'); hash(painting.sha256, 'painting.sha256'); num(painting.width, 'painting.width', true); num(painting.height, 'painting.height', true);
-  if (painting.armsDown !== true) p.add(code, `unknown — ${where} painting.armsDown: explicit true declaration required`);
-  const points = obj(painting.points, 'painting.points', [...SHOULDER_JOINTS]);
-  for (const n of SHOULDER_JOINTS) if (!pt(points[n])) p.add(code, `unknown — ${where} painting.points.${n}: expected two finite picture coordinates`);
-  const calibration = obj(root.calibration, 'calibration', ['cameraToPainting', 'paintingToRig']);
-  for (const n of ['cameraToPainting', 'paintingToRig']) {
-    const c = obj(calibration[n], `calibration.${n}`, ['value', 'absoluteError', 'source']);
-    num(c.value, `${n}.value`, true); num(c.absoluteError, `${n}.absoluteError`); str(c.source, `${n}.source`);
-    if (finite(c.value) && finite(c.absoluteError) && c.absoluteError >= c.value) p.add(code, `unknown — ${where} calibration.${n}: absoluteError must be smaller than value`);
-  }
-  const target = obj(root.target, 'target', ['bone', 'shoulders', 'hips', 'ears', 'idle']); str(target.bone, 'target.bone');
-  if (target.idle !== 'add') p.add(code, `unknown — ${where} target.idle: expected explicit add`);
-  for (const n of ['shoulders', 'hips', 'ears']) { const sides = obj(target[n], `target.${n}`, ['r', 'l']); str(sides.r, `target.${n}.r`); str(sides.l, `target.${n}.l`); }
-  p.throwIfAny();
-  return d as ShoulderConfig;
-}
 export interface ShoulderSample { frame: number; sourceTime: number; t: number; states: States; sequencePx: number; paintingPx: number; worldUnits: number; sourceBoundUnits: number; toleranceUnits: number }
 export interface ShoulderReading {
   status: 'read'; method: 'bilateral-hip-ear-rest'; axis: 'world-up'; evidence: 'SUPPLIED'; target: ShoulderConfig['target'];
@@ -102,20 +35,22 @@ function calibrationFinite(p: Problems, at: string, values: Record<string, numbe
 /** The new reading inspects actual supplied input, before retarget can hold a missing point. */
 export function readShoulderSignal(c: ShoulderConfig, seq: PoseSequence, rest: PoseSequence, minScore: number): ShoulderResult {
   const p = new Problems();
-  if (!seq.cleaned || !rest.cleaned) p.add('SHOULDER_LIFT_INPUT', 'unknown — active and rest sequences must both have the actual cleaned record');
+  checkShoulderConfig(c, 'configuration', p);
+  if (p.any) return { status: 'unknown', problems: p.list };
+  if (!finite(minScore) || minScore < 0) p.add('SHOULDER_LIFT_INPUT', `unknown — minScore must be finite and nonnegative, found ${minScore}`);
   if (seq.width !== rest.width || seq.height !== rest.height) p.add('SHOULDER_LIFT_CALIBRATION', `unknown — rest dimensions ${rest.width}x${rest.height} differ from active ${seq.width}x${seq.height}; require a common declared camera domain`);
-  for (const [name, s] of [['active', seq], ['rest', rest]] as const) {
-    if (c.camera.mode === 'normalised' && (!s.camera || !s.cameraSource)) p.add('SHOULDER_LIFT_CALIBRATION', `unknown — ${name} camera is absent or untraceable; normalised requires supplied camera and cameraSource`);
-    if (c.camera.mode === 'fixed' && s.camera) p.add('SHOULDER_LIFT_CALIBRATION', `unknown — ${name} carries camera normalization but configuration declares fixed`);
-  }
-  const track = (s: PoseSequence, person: string, domain: string) => { try { return personTrack(s, person, domain); } catch (e) { p.add('SHOULDER_LIFT_INPUT', `unknown — ${domain} person "${person}": ${String(e)}`); return []; } };
-  const active = track(seq, c.person, 'shoulder active'), resting = track(rest, c.rest.person, 'shoulder rest');
+  const active = shoulderTrack(seq, c.person, 'active', c.camera.mode, p);
+  const resting = shoulderTrack(rest, c.rest.person, 'rest', c.camera.mode, p);
   const sample = (j: Partial<Record<string, Joint>>, i: number, t: number, domain: string): { points: Points; states: States } => {
     const points = {} as Points, states = {} as States;
     for (const n of SHOULDER_JOINTS) {
       const v = j[n];
-      if (!v || (v.state !== 'observed' && v.state !== 'inferred') || !pt(v.at) || (v.score !== undefined && (!finite(v.score) || v.score < minScore))) p.add('SHOULDER_LIFT_JOINT', `unknown — ${domain} joint "${n}" frame ${i} (t=${t}s): found ${v?.state ?? 'absent'}${v?.score === undefined ? '' : ` score ${v.score}`}; require observed or inferred finite position with no supplied score below ${minScore}, no retarget hold`);
-      else { points[n] = v.at; states[n] = v.state; }
+      if (!Object.hasOwn(j, n) || !v || !Object.hasOwn(v, 'state') || !Object.hasOwn(v, 'at') ||
+          (v.state !== 'observed' && v.state !== 'inferred') || !pt(v.at) ||
+          (v.score !== undefined && (!finite(v.score) || v.score < minScore))) {
+        const state = Object.hasOwn(j, n) ? v?.state : undefined;
+        p.add('SHOULDER_LIFT_JOINT', `unknown — ${domain} joint "${n}" frame ${i} (t=${t}s): found ${state ?? 'absent'}${v?.score === undefined ? '' : ` score ${v.score}`}; require observed or inferred finite position with no supplied score below ${minScore}, no retarget hold`);
+      } else { points[n] = v.at; states[n] = v.state; }
     }
     return { points, states };
   };
@@ -138,6 +73,9 @@ export function readShoulderSignal(c: ShoulderConfig, seq: PoseSequence, rest: P
   const pv = vector(c.painting.points), pvNorm = Math.hypot(...pv);
   const maxA = ca + da, maxGain = gain + dg, twoER = 2 * eR, twoEF = 2 * eF, maxSpan0 = span0 + twoER;
   calibrationFinite(p, 'calibration products', { q0, span0, gain, errorProductBA: cb * da, errorProductAB: ca * db, errorProductDADB: da * db, dg, maxA, maxGain, eR, eF, ep, twoER, twoEF, maxSpan0, paintingX: pv[0], paintingY: pv[1], paintingNorm: pvNorm });
+  for (const [name, sample] of [['rest', c.rest], ['sampling', c.sampling], ['painting', c.painting]] as const) {
+    if (sample.resolutionPx / 2 === 0) p.add('SHOULDER_LIFT_CALIBRATION', `unknown — ${name} resolutionPx ${sample.resolutionPx} has no representable positive half-cell error`);
+  }
   if (gain <= 0) p.add('SHOULDER_LIFT_CALIBRATION', 'unknown — nonrepresentable positive calibration gain');
   if (p.any) return { status: 'unknown', problems: p.list };
   let dq0Max = 0;
@@ -182,6 +120,7 @@ export function shoulderRigGuard(c: ShoulderConfig, rest: Rest, map: JointMap, d
   for (const [kind, r, l] of [['shoulders', 'r_shoulder', 'l_shoulder'], ['hips', 'r_hip', 'l_hip'], ['ears', 'r_ear', 'l_ear']] as const) for (const [side, joint] of [['r', r], ['l', l]] as const) {
     const name = c.target[kind][side], found = pointAt(rest, lengths, name);
     if (!found) p.add('SHOULDER_LIFT_RIG', `unknown — ${kind}.${side} rig point "${name}" is absent`);
+    else if (!pt(found)) p.add('SHOULDER_LIFT_RIG', `unknown — ${kind}.${side} rig point "${name}" is [${found}]; require finite coordinates`);
     else rp[joint] = found;
     for (const part of pointParts(name)) {
       const bone = partBone(part);
@@ -224,7 +163,7 @@ export function shoulderRigGuard(c: ShoulderConfig, rest: Rest, map: JointMap, d
 }
 /** The same declared 8192 component bound applies after composing world lift. */
 export function shoulderOrigin(point: string, at: readonly [number, number], frame: number): void {
-  if (!at.every(finite) || Math.max(Math.abs(at[0]), Math.abs(at[1])) > 8192) fail('RIG', `point "${point}" frame ${frame}: final world origin [${at.join(', ')}] must have finite component magnitudes <= 8192 units`);
+  if (!pt(at) || Math.max(Math.abs(at[0]), Math.abs(at[1])) > 8192) fail('RIG', `point "${point}" frame ${frame}: final world origin [${at.join(', ')}] must have finite component magnitudes <= 8192 units`);
 }
 /** Guard actual matrices, never infer world-up from a local axis. */
 export function shoulderMatrix(b: RawBone, frame: number): void {

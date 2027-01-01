@@ -26,8 +26,8 @@ export function measuredPoint(point: [number, number] | null, name: string, fram
 
 export function shoulderUnit(scale: number, pixels: number): number {
   const width = scale * pixels;
-  if (!Number.isFinite(width) || width <= 0) {
-    throw new Error(`median shoulder width ${pixels}px × rig scale ${scale} is ${width}; expected a positive finite width`);
+  if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(1 / width)) {
+    throw new Error(`median shoulder width ${pixels}px × rig scale ${scale} is ${width}; expected a positive finite width with a finite reciprocal`);
   }
   return width;
 }

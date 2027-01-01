@@ -16,8 +16,9 @@
  * neither.
  */
 import { BONE_CHANNELS, collisionCells, keyedBy, own, targetOf, type RigcTrack, type Target } from './idle-targets.ts';
-import { loopTrack } from './idle-loop.ts';
-import { foldRgbIntoTwoColour, sliceTrackChannels } from './idle-colour.ts';
+import { carryTrack } from './idle-carry.ts';
+import { idleInput } from './idle-input.ts';
+import { sliceTrackChannels } from './idle-colour.ts';
 
 export { boneIdentity, keyedBy, targetOf, trackLabel, type RigcKey, type RigcTrack, type Target } from './idle-targets.ts';
 export { loopTrack, sampleNumericTrack } from './idle-loop.ts';
@@ -86,16 +87,29 @@ export function readIdle(
   /** The translated bone (the hip) when it lies under this bone, else null: a translate above it moves the origin the retarget places. */
   translatedBelow: (bone: string) => string | null = () => null,
 ): IdleReading {
-  const D = idle.duration as number;
-  const tracks = (Array.isArray(idle.tracks) ? idle.tracks : []) as RigcTrack[];
+  const { duration: D, tracks } = idleInput(name, idle, into, newTracks, motion.groups);
   const keyed = keyedBy(newTracks, motion.groups);
   const dropped: IdleDropped[] = [];
   const keptOut: IdleKeptOut[] = [];
   const carriedTracks: RigcTrack[] = [];
   const absorbedOwn = new Set<RigcTrack>();
+  function drop(tr: RigcTrack, target: Target, foldRgb = false): void {
+    const members = target.kind === 'group' ? [...own(motion.groups, target.name)!] : null;
+    const entry: IdleDropped = { target, members, property: tr.property, keys: tr.keys.length, duration: D, carried: null, notCarried: null };
+    dropped.push(entry);
+    if (!carry) return;
+    const result = carryTrack(tr, target, D, duration, motion.easings,
+      () => setupOf(target, tr.property, tr.keys[0]?.v), foldRgb ? newTracks : undefined);
+    if ('reason' in result) {
+      entry.notCarried = result.reason;
+      return;
+    }
+    if (result.absorbed !== undefined) absorbedOwn.add(result.absorbed);
+    entry.carried = { keys: result.track.keys.length, cycles: result.cycles, seams: result.seams };
+    carriedTracks.push(result.track);
+  }
   for (const tr of tracks) {
-    const target = targetOf(tr);
-    if (target === null) continue;
+    const target = targetOf(tr)!;
     const hitCells = collisionCells(tr, keyed, motion.groups);
     if (hitCells.length > 0) {
       // #451: a slot `rgba`, `rgba2` or `rgb2` track whose only collision is `rgb`
@@ -105,44 +119,8 @@ export function readIdle(
         const hitBy = [...new Set(hitCells.map((x) => x.by))];
         if (hitChannelNames.length === 1 && hitChannelNames[0] === 'rgb') {
           keptOut.push({ target, property: 'rgb', reason: `"${into}"'s own ${hitBy.join(', ')} keys it` });
-          if (tr.property === 'rgba') {
-            const alphaTr = sliceTrackChannels(tr, 'alpha', 3, 4);
-            const entry: IdleDropped = { target, members: null, property: 'alpha', keys: alphaTr.keys.length, duration: D, carried: null, notCarried: null };
-            if (carry) {
-              const c = loopTrack(alphaTr, D, duration, motion.easings, () => setupOf(target, 'alpha', alphaTr.keys[0]?.v));
-              if ('reason' in c) entry.notCarried = c.reason;
-              else {
-                entry.carried = { keys: c.track.keys.length, cycles: c.cycles, seams: c.seams };
-                carriedTracks.push(c.track);
-              }
-            }
-            dropped.push(entry);
-            continue;
-          }
-          // `rgba2` or `rgb2`: `rigc-motion/1` has no standalone `dark` timeline, so with `carry`
-          // the looped track takes `own`'s `rgb` on channels 0..2 and replaces the standalone `rgb` track.
-          const ownRgb = newTracks.find((o) => {
-            const ot = targetOf(o);
-            return o.property === 'rgb' && ((ot?.kind === 'slot' && ot.name === target.name) || (ot?.kind === 'group' && (own(motion.groups, ot.name) ?? []).includes(target.name)));
-          });
-          const entry: IdleDropped = { target, members: null, property: tr.property, keys: tr.keys.length, duration: D, carried: null, notCarried: null };
-          if (carry) {
-            const c = loopTrack(tr, D, duration, motion.easings, () => setupOf(target, tr.property, tr.keys[0]?.v));
-            if ('reason' in c) entry.notCarried = c.reason;
-            else if (ownRgb !== undefined && targetOf(ownRgb)?.kind === 'slot') {
-              const folded = foldRgbIntoTwoColour(c.track, ownRgb, motion.easings);
-              if ('reason' in folded) entry.notCarried = folded.reason;
-              else {
-                absorbedOwn.add(ownRgb);
-                entry.carried = { keys: folded.track.keys.length, cycles: c.cycles, seams: c.seams };
-                carriedTracks.push(folded.track);
-              }
-            } else {
-              entry.carried = { keys: c.track.keys.length, cycles: c.cycles, seams: c.seams };
-              carriedTracks.push(c.track);
-            }
-          }
-          dropped.push(entry);
+          if (tr.property === 'rgba') drop(sliceTrackChannels(tr, 'alpha', 3, 4), target);
+          else drop(tr, target, true);
           continue;
         }
       }
@@ -151,7 +129,7 @@ export function readIdle(
       continue;
     }
     // A rotate, scale or shear above a mapped bone turns it off the angle its keys assume (the key formula holds unmapped bones at setup).
-    const bones = target.kind === 'bone' ? [target.name] : target.kind === 'group' && Object.hasOwn(BONE_CHANNELS, tr.property) ? [...(own(motion.groups, target.name) ?? [])] : [];
+    const bones = target.kind === 'bone' ? [target.name] : target.kind === 'group' && Object.hasOwn(BONE_CHANNELS, tr.property) ? [...own(motion.groups, target.name)!] : [];
     const under = TRANSLATES.has(tr.property) ? [] : [...new Set(bones.flatMap((b) => mappedBelow(b)))];
     const hipBelow = TRANSLATES.has(tr.property) ? bones.map((b) => translatedBelow(b)).find((h) => h !== null) ?? null : null;
     if (hipBelow !== null) {
@@ -162,18 +140,9 @@ export function readIdle(
       keptOut.push({ target, property: tr.property, reason: `moves mapped bone(s) ${under.map((b) => `"${b}"`).join(', ')} below it; the retarget's keys assume it at setup` });
       continue;
     }
-    const entry: IdleDropped = { target, members: target.kind === 'group' ? [...(own(motion.groups, target.name) ?? [])] : null, property: tr.property, keys: tr.keys.length, duration: D, carried: null, notCarried: null };
-    if (carry) {
-      const c = loopTrack(tr, D, duration, motion.easings, () => setupOf(target, tr.property, tr.keys[0]?.v));
-      if ('reason' in c) entry.notCarried = c.reason;
-      else {
-        entry.carried = { keys: c.track.keys.length, cycles: c.cycles, seams: c.seams };
-        carriedTracks.push(c.track);
-      }
-    }
-    dropped.push(entry);
+    drop(tr, target);
   }
-  const notTracks = NOT_TRACKS.filter((k) => idle[k] !== undefined);
+  const notTracks = NOT_TRACKS.filter((k) => own(idle, k) !== undefined);
   const ownTracks = absorbedOwn.size === 0 ? [...newTracks] : newTracks.filter((t) => !absorbedOwn.has(t));
   return { animation: name, duration: D, tracks: tracks.length, dropped, keptOut, notTracks, carriedTracks, ownTracks };
 }

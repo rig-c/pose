@@ -1,7 +1,12 @@
-import { type Body18 } from './joints.ts';
-import type { HipsInferred } from './pose-model-hips.ts';
-import type { CleanHold, CleanSeam, CleanUnheld, HoldParams } from './pose-model-holds.ts';
+import type { Body18 } from './joints.ts';
+import type { CleanRecord } from './pose-model-clean.ts';
+import type { FrameDepth } from './pose-model-depth.ts';
 
+export { CLEAN_SPEC, type CleanRecord, type CleanSpike, type DepthParams, type PelvisParams } from './pose-model-clean.ts';
+export {
+  DEPTH_SEGMENTS, type DepthSegment, DEPTH_SEGMENT_NAMES, DEPTH_SOURCES, type DepthSource,
+  type SegmentDepth, type FrameDepth, DEPTH_GAITS, type DepthGait,
+} from './pose-model-depth.ts';
 export { type Run, type PelvisFit, type HipsInferred, copyHipsInferred, measuredFrames } from './pose-model-hips.ts';
 export {
   type HoldParams, type CleanHold, type CleanSeam, type CleanUnheld, holdParamsOf, copyHold, copyUnheld,
@@ -16,49 +21,6 @@ export const POSE_SPEC_PELVIS = 'rig-pose-sequence/1.1';
 export const POSE_SPEC_DEPTH = 'rig-pose-sequence/1.2';
 
 export const POSE_MINOR = 2;
-
-/**
- * The limb segments a frame's `depth` names (rig-c/pose#281), each from its
- * proximal joint to its distal one: the sign is + when the distal joint is
- * nearer the camera than the proximal one.
- */
-export const DEPTH_SEGMENTS = {
-  r_upper_arm: ['r_shoulder', 'r_elbow'],
-  r_forearm: ['r_elbow', 'r_wrist'],
-  r_thigh: ['r_hip', 'r_knee'],
-  r_shin: ['r_knee', 'r_ankle'],
-  l_upper_arm: ['l_shoulder', 'l_elbow'],
-  l_forearm: ['l_elbow', 'l_wrist'],
-  l_thigh: ['l_hip', 'l_knee'],
-  l_shin: ['l_knee', 'l_ankle'],
-} as const satisfies Record<string, readonly [Body18, Body18]>;
-
-export type DepthSegment = keyof typeof DEPTH_SEGMENTS;
-
-export const DEPTH_SEGMENT_NAMES = Object.keys(DEPTH_SEGMENTS) as DepthSegment[];
-
-/** Where a segment's depth came from: read off the picture's 2D lengths (`clean --depth`), or a 3D detector's. */
-export const DEPTH_SOURCES = ['derived', 'measured'] as const;
-
-export type DepthSource = (typeof DEPTH_SOURCES)[number];
-
-/**
- * One segment's depth on one frame (rig-c/pose#281): `ratio` its drawn length ÷
- * its rest length; `sign` +1 when its distal joint is nearer the camera than its
- * proximal one, −1 farther, 0 flat (or not decided); `source` as above.
- */
-export interface SegmentDepth {
-  ratio: number;
-  sign: -1 | 0 | 1;
-  source: DepthSource;
-}
-
-export type FrameDepth = Partial<Record<DepthSegment, SegmentDepth>>;
-
-/** The gait `clean --depth` was told the clip is (rig-c/pose#336): the signs are the same for both; it decides the joint `--draw-order depth` orders the legs by. */
-export const DEPTH_GAITS = ['walk', 'run'] as const;
-
-export type DepthGait = (typeof DEPTH_GAITS)[number];
 
 /**
  * Where a sequence's `pelvisTilt` came from (rig-c/pose#288): `silhouette` — the
@@ -125,50 +87,6 @@ export interface CameraFrame {
   tx: number;
   ty: number;
   inliers: number;
-}
-
-/**
- * The record `rig-pose clean` writes into the sequence it cleaned (#67), and
- * the one thing `retarget` requires of a sequence: the step is the record, not
- * a fixed amount of smoothing (windows of 1 are a cleaned sequence too).
- */
-export const CLEAN_SPEC = 'rig-pose-clean/1';
-
-export interface CleanSpike {
-  frame: number;
-  joint: Body18;
-}
-
-/** rig-c/pose#288: clean smoothed the sequence's `pelvisTilt` as its own track, over the legs' window (`loop` as the record's). */
-export interface PelvisParams {
-  window: number;
-}
-
-/** rig-c/pose#281: clean derived each frame's `depth` (`source: "derived"`) for this gait. */
-export interface DepthParams {
-  gait: DepthGait;
-}
-
-export interface CleanRecord {
-  spec: typeof CLEAN_SPEC;
-  /**
-   * `hipsInferred` is present only when clean marked the hips (`--hips-inferred`).
-   * `hold` (#91): the stillness hold's figures, or "off"; absent in a record
-   * written before #91.
-   */
-  params: { loop: boolean; legs: number; rest: number; hipsInferred?: HipsInferred; hold?: HoldParams | 'off'; pelvis?: PelvisParams; depth?: DepthParams };
-  /**
-   * `found`: every joint the spike step replaced, by frame (index into `frames`)
-   * and joint. `untested`: the frames the spike step did not test, because a
-   * clip end cuts their window (none under `loop`).
-   */
-  spikes: { found: CleanSpike[]; untested: number[] };
-  /** Mean |second difference| of y, px/f², before and after; null where no joint has three consecutive positions. */
-  jitter: { before: number | null; after: number | null };
-  /** The stillness holds (#91), per joint; present, with `unheld`, exactly when `params.hold` is an object. */
-  holds?: CleanHold[];
-  unheld?: CleanUnheld[];
-  seams?: CleanSeam[];
 }
 
 export interface PoseSequence {

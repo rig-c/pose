@@ -2,24 +2,26 @@ import { median, CLOTH } from './compare.ts';
 import { Refusal, Problems } from './problems.ts';
 import { readClothForFit, referenceWindows, scoreWindows } from './cloth-fit-windows.ts';
 import { fitCandidates, selectFit, type EvaluatedCandidate } from './cloth-fit-candidates.ts';
-import type { FitSkirtPhysicsOptions, ClothFitResult, CorePhysicsTimeline, Pt } from './cloth-types.ts';
+import type { FitSkirtPhysicsOptions, ClothFitResult, Pt } from './cloth-types.ts';
 import type { CompiledDocument, RawPose } from '@rig-c/core/core';
-import { poseRawSetup, poseRawAnimationEach, physicsClockStep } from '@rig-c/core/core';
+import { poseRawAnimationEach, physicsClockStep } from '@rig-c/core/core';
 import type { JointMap } from './map.ts';
 import { pointAt } from './map.ts';
-import { discoverSkirtPhysics, SKIRT_PHYSICS_GRID, FITTED_PHYSICS_PROPS } from './cloth-physics.ts';
+import { discoverSkirtPhysics, SKIRT_PHYSICS_GRID } from './cloth-physics.ts';
 import { hipOf, wrap } from './retarget.ts';
 import { clothStepCount, checkClothPhysicsSteps, poseSkirtFrame } from './cloth-measure.ts';
-import { meshSetupSigns, countFoldedTriangles } from './cloth-folds.ts';
+import { countFoldedTriangles } from './cloth-folds.ts';
+import { fitTimelines } from './cloth-fit-timelines.ts';
+import { fitSetup, ownFitAttachments } from './cloth-fit-setup.ts';
 import { measureSkirtTriangles } from './cloth-geometry.ts';
 
 /**
- * Fit the skirt's physics constraints on `doc` (animation `opts.animation`) against a reference
+ * Fit the skirt's physics constraints on `input` (animation `opts.animation`) against a reference
  * `rig-c-cloth-track/0` (`refText` from `refWhere`). Pure in-memory search over Candidate 0 (the rig's
  * own setup values) and `opts.grid ?? SKIRT_PHYSICS_GRID` using `poseRawAnimationEach(..., physicsClockStep)`.
  */
 export function fitSkirtPhysics(
-  doc: CompiledDocument,
+  input: CompiledDocument,
   map: JointMap,
   mapWhere: string,
   refText: string,
@@ -28,23 +30,43 @@ export function fitSkirtPhysics(
 ): ClothFitResult {
   const ref = readClothForFit(refText, refWhere);
   const p = new Problems();
-  const windows = opts.windows !== undefined && opts.windows.length > 0 ? [...opts.windows] : ref.windows;
+  const windows = opts.windows !== undefined && opts.windows.length > 0 ? opts.windows : ref.windows;
   if (windows.length === 0) {
     p.add(
       'CLOTH_FIT_WINDOWS',
       `--cloth-track ${refWhere} carries no "skirtSwing" windows and --cloth-windows was not given; pass --cloth-windows <t0-t1,...> or measure the reference track with rig-pose cloth --windows <t0-t1,...>`,
     );
-    p.throwIfAny();
   }
+  const windowNames = new Set<string>();
+  for (const [i, w] of windows.entries()) {
+    if (!Object.hasOwn(windows, i) || w == null) {
+      p.add('CLOTH_FIT_WINDOWS', `${refWhere}: window at index ${i} is missing; expected a named time interval`);
+      continue;
+    }
+    if (windowNames.has(w.name)) p.add('CLOTH_FIT_WINDOWS', `${refWhere}: window "${w.name}" occurs twice; each report window needs a unique name`);
+    windowNames.add(w.name);
+    if (!Number.isFinite(w.from) || !Number.isFinite(w.to) || w.from < 0 || w.to <= w.from) {
+      p.add('CLOTH_FIT_WINDOWS', `${refWhere}: window "${w.name}" is ${w.from}–${w.to}s; expected finite times with 0 ≤ start < end`);
+    }
+  }
+  p.throwIfAny();
 
+  const doc = ownFitAttachments(input);
   const { slots: skirtSlots, constraints: discovered } = discoverSkirtPhysics(doc, map, opts.skirtSlots, opts.rigWhere);
   const hips = hipOf(map);
   if ('problem' in hips) {
     p.add('CLOTH_HIP', `${mapWhere}: ${hips.problem}`);
   }
-  const animIndex = doc.animations.findIndex((a) => a.name === opts.animation);
+  for (const [i, a] of doc.animations.entries()) {
+    if (!Object.hasOwn(doc.animations, i) || a == null) {
+      p.add('CLOTH_ANIMATION', `${opts.rigWhere}: animation at index ${i} is missing; the fold check needs every animation`);
+    } else if (a.name !== opts.animation && !(a.timelines.duration >= 0)) {
+      p.add('CLOTH_ANIMATION', `animation "${a.name}" in ${opts.rigWhere} has duration ${a.timelines.duration} s; the fold check needs a non-negative duration`);
+    }
+  }
+  const animIndex = doc.animations.findIndex((a) => a?.name === opts.animation);
   if (animIndex < 0) {
-    const names = doc.animations.map((a) => a.name);
+    const names = doc.animations.map((a) => a?.name);
     p.add('CLOTH_ANIMATION', `${opts.rigWhere} has no animation "${opts.animation}"; its animations are ${names.length === 0 ? 'none' : names.join(', ')}`);
   } else if (!(doc.animations[animIndex]!.timelines.duration > 0)) {
     p.add('CLOTH_ANIMATION', `animation "${opts.animation}" in ${opts.rigWhere} has duration ${doc.animations[animIndex]!.timelines.duration} s; a cloth fit needs a non-zero duration`);
@@ -57,53 +79,11 @@ export function fitSkirtPhysics(
   const stepCount = clothStepCount(duration, fps, opts.animation, opts.rigWhere);
   const dt = 1 / fps;
   checkClothPhysicsSteps(doc, dt, opts.rigWhere);
-  const steps = Array.from({ length: stepCount }, () => dt);
   const nRig = stepCount + 1;
   const refWindows = referenceWindows(ref, windows, refWhere, opts.animation, duration, nRig);
 
-  // Setup pose for fold orientation signs (read from the setup rest pose for every mesh attachment on the
-  // skirt slots, even when a slot shows another attachment or null at setup, matching rig-c's rest table)
-  // and initial relative bone angles.
-  const setupPose = poseRawSetup(doc);
   const slotSet = new Set(skirtSlots);
-  const setupSignsByAttachment = new Map<string, Int8Array>();
-  for (const d of setupPose.drawn) {
-    if (!slotSet.has(d.slot) || d.kind !== 'mesh') continue;
-    setupSignsByAttachment.set(`${d.slot}\u0000${d.attachment}`, meshSetupSigns(d.vertices, d.triangles, d.uvs));
-  }
-  for (const slot of skirtSlots) {
-    const attNames = new Set<string>();
-    for (const skin of doc.skins) {
-      const perSlot = skin.attachments[slot];
-      if (perSlot === undefined) continue;
-      for (const [attName, att] of Object.entries(perSlot)) {
-        const g = att.geometry;
-        if (g !== undefined && (g.kind === 'mesh' || g.kind === 'linkedmesh')) {
-          attNames.add(attName);
-        }
-      }
-    }
-    for (const attName of attNames) {
-      const key = `${slot}\u0000${attName}`;
-      if (setupSignsByAttachment.has(key)) continue;
-      const restPose = poseRawSetup({
-        ...doc,
-        slots: doc.slots.map((s) => (s.name === slot ? { ...s, setup: attName } : s)),
-      });
-      const d = restPose.drawn.find((x) => x.slot === slot && x.attachment === attName && x.kind === 'mesh');
-      if (d !== undefined) {
-        setupSignsByAttachment.set(key, meshSetupSigns(d.vertices, d.triangles, d.uvs));
-      }
-    }
-  }
-  const setupBones = new Map(setupPose.bones.map((b) => [b.name, b]));
-  const setupRelDegByBone = new Map<string, number>();
-  for (const { record } of discovered) {
-    const b = setupBones.get(record.bone);
-    const parent = b?.parent ? setupBones.get(b.parent) : undefined;
-    setupRelDegByBone.set(record.bone, b === undefined ? 0 : wrap(b.rotationX - (parent?.rotationX ?? 0)));
-  }
-
+  const { setupSignsByAttachment, setupRelDegByBone } = fitSetup(doc, slotSet, discovered);
   const lengths = new Map(doc.bones.map((b) => [b.name, b.length ?? 0]));
   const [rSpec, lSpec] = (hips as { joints: [string, string]; points: [string, string] }).joints[0] === 'r_hip'
     ? (hips as { points: [string, string] }).points
@@ -111,16 +91,17 @@ export function fitSkirtPhysics(
 
   // Build Candidate 0 (rig's own setup values) + grid candidates (1 .. grid.length).
   const grid = opts.grid ?? SKIRT_PHYSICS_GRID;
+  for (let i = 0; i < grid.length; i++) {
+    if (!Object.hasOwn(grid, i) || grid[i] == null) {
+      p.add('CLOTH_FIT_CONSTRAINTS', `${opts.rigWhere}: candidate #${i + 1} is missing; expected a physics grid entry`);
+    }
+  }
+  p.throwIfAny();
   const candidateDefs = fitCandidates(discovered, grid);
 
-  const fittedNames = new Set(discovered.map((d) => d.record.name));
-  // Keep every existing physics timeline except the five fitted properties on the fitted constraints,
-  // matching `emitPhysicsTracks` (so `wind`, `gravity`, `reset`, and other constraints stay in place).
-  const isFittedTimeline = (tl: CorePhysicsTimeline): boolean =>
-    tl.name !== null && fittedNames.has(tl.name) && (FITTED_PHYSICS_PROPS as readonly string[]).includes(tl.kind);
-  const keptPhysByAnim = doc.animations.map((a) => (a.constraints.physicsKeyed ?? []).filter((tl) => !isFittedTimeline(tl)));
-  const stepsByAnim = doc.animations.map((a) =>
-    Array.from({ length: clothStepCount(a.timelines.duration, fps, a.name, opts.rigWhere) }, () => dt),
+  const withTimelines = fitTimelines(doc, discovered, opts.rigWhere);
+  const stepsByAnim = doc.animations.map((a, i) =>
+    Array.from({ length: i === animIndex ? stepCount : clothStepCount(a.timelines.duration, fps, a.name, opts.rigWhere) }, () => dt),
   );
 
   let rigHipWidth = 0;
@@ -131,28 +112,7 @@ export function fitSkirtPhysics(
   const evaluated: EvaluatedCandidate[] = [];
 
   for (const def of candidateDefs) {
-    const candidatePhysTimelines: CorePhysicsTimeline[] = def.constraints.flatMap((c) =>
-      FITTED_PHYSICS_PROPS.map((kind) => ({
-        name: c.name,
-        kind,
-        keys: [{ time: 0, values: [Math.fround(c[kind])], stated: { time: 0, values: [c[kind]] }, curve: 'linear' as const }],
-      })),
-    );
-    const docCandidate: CompiledDocument = {
-      ...doc,
-      animations: doc.animations.map((a, idx) => {
-        const physTimelines = [...keptPhysByAnim[idx]!, ...candidatePhysTimelines];
-        return {
-          ...a,
-          constraints: {
-            ...a.constraints,
-            physics: physTimelines.length,
-            physicsKeyed: physTimelines,
-          },
-        };
-      }),
-    };
-
+    const docCandidate = withTimelines(def);
     const rawHipX: number[] = [];
     const rawHipW: number[] = [];
     const rawHemMidWorld: number[] = [];
@@ -179,7 +139,7 @@ export function fitSkirtPhysics(
     poseRawAnimationEach(
       docCandidate,
       opts.animation,
-      steps,
+      stepsByAnim[animIndex]!,
       {},
       'animation',
       (pose, i) => {
@@ -269,6 +229,10 @@ export function fitSkirtPhysics(
     const { totalScore, passes, checks, winReports } = scoreWindows(
       refWindows, hipSeries, hemSeries, renStroke, `${opts.rigWhere}, candidate #${def.candidate}`,
     );
+
+    if (!Number.isFinite(totalScore)) {
+      throw new Refusal([{ code: 'CLOTH_GEOMETRY', text: `${opts.rigWhere}, candidate #${def.candidate}: total score ${totalScore} over ${checks} checks; ranking requires a finite score` }]);
+    }
 
     evaluated.push({
       def,

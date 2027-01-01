@@ -1,15 +1,18 @@
 import { type Chain, rigPoint } from './map.ts';
+import { Refusal } from './problems.ts';
 import type { Alternates } from './retarget-alternates.ts';
-import { DEG, pictureAngle } from './retarget-geometry.ts';
+import { DEG } from './retarget-geometry.ts';
 import type { RetargetInput } from './retarget-input.ts';
 import { NOD_RESIDUAL_HEAD_GAIN, type Nod } from './retarget-nod.ts';
 import { type Anchor, headOf, wrap } from './retarget-readings.ts';
 import type { DirectTargets } from './retarget-targets.ts';
 import type { Pt } from './retarget-types.ts';
 import type { WorldPose } from './retarget-world.ts';
-import { isRaised, overflow, RANGE_SLACK } from './switch.ts';
+import { overflow, RANGE_SLACK } from './switch.ts';
 import { headAnchorSolver } from './retarget-head-anchor.ts';
 import { aimForearm, balanceElbows, headFrame } from './retarget-gestures-symmetric.ts';
+import { symmetricArmSetup, symmetricRefusal } from './retarget-gestures-setup.ts';
+import { keySupportChain, supportActiveAngles } from './retarget-gestures-support.ts';
 
 /**
  * Reference frame for sets declaring `anchor` (`rig-c/pose#191`): `'head-local'`
@@ -22,7 +25,7 @@ export const HEAD_ANCHOR_FRAME: 'head-local' | 'world-fixed' | 'off' = 'head-loc
 export function gestureSolvers(
   input: RetargetInput, direct: DirectTargets, world: WorldPose, alternates: Alternates, nod: Nod,
 ) {
-  const { head, hips, map, rest, series, keyTimes } = input;
+  const { head, hips, map, rest, keyTimes } = input;
   const { targets, restOf } = direct;
   const { posedOrigin, posedPoint, mappedAbove, turnAbove, turn } = world;
   const { rawTargets, covered } = alternates;
@@ -76,7 +79,17 @@ export function gestureSolvers(
     }
     return { origin, rotDeg };
   };
-  const solveHeadAnchorFrame = headAnchorSolver(input, direct, world, HEAD_ANCHOR_FRAME, finalHeadPose);
+  const solveHeadAnchor = headAnchorSolver(input, direct, world, HEAD_ANCHOR_FRAME, finalHeadPose);
+  const solveHeadAnchorFrame = (set: (typeof map.alternates)[number], c: Chain, i: number) => {
+    const solved = solveHeadAnchor(set, c, i);
+    if (solved !== null && (!Number.isFinite(solved.a0) || !Number.isFinite(solved.a1))) {
+      throw new Refusal([{
+        code: 'MAP_ALT_ANCHOR',
+        text: `set "${set.name}", chain "${c.name}", frame ${i}: head anchor target (${solved.targetTip}) gives bones "${c.bones[0]}" and "${c.bones[1]}" angles ${solved.a0}° and ${solved.a1}°; both must be finite`,
+      }]);
+    }
+    return solved;
+  };
   /**
    * #188: For an active raised chain in a set that declares a `support` arm, compute the
    * outward-cleared world angles `[a0, a1]` on frame `i` from the scan's 2D shoulder→wrist
@@ -84,53 +97,7 @@ export function gestureSolvers(
    */
   const solveSupportActiveFrame = (set: (typeof map.alternates)[number], c: Chain, i: number): [number, number] | null => {
     if (c.bones.length < 2 || c.joints.length < 3) return null;
-    const [b0, b1] = c.bones as [string, string];
-    const drawn0 = set.drawn[b0];
-    const drawn1 = set.drawn[b1];
-    if (drawn0 === undefined || drawn1 === undefined || !isRaised(drawn0)) return null;
-    const S0 = rigPoint(rest, b0);
-    const E0 = rigPoint(rest, b1);
-    const wSpec = c.aim[1] === 'x' ? `${b1}:tip` : c.aim[1]!;
-    const W0 = rigPoint(rest, wSpec);
-    if (S0 === null || E0 === null || W0 === null) return null;
-    const l0 = Math.hypot(E0[0] - S0[0], E0[1] - S0[1]);
-    const l1 = Math.hypot(W0[0] - E0[0], W0[1] - E0[1]);
-    let rigEye0 = 0.32 * l0;
-    let headX0 = 0;
-    if (gestureHead !== null) {
-      const ha0 = rigPoint(rest, gestureHead.points[0]);
-      const hb0 = rigPoint(rest, gestureHead.points[1]);
-      if (ha0 !== null && hb0 !== null) {
-        const d = Math.hypot(hb0[0] - ha0[0], hb0[1] - ha0[1]);
-        if (d > 1e-6) {
-          rigEye0 = d;
-          headX0 = (ha0[0] + hb0[0]) / 2;
-        }
-      }
-    }
-    const Ex = S0[0] + l0 * Math.cos(drawn0 / DEG);
-    const outSign: 1 | -1 = Ex <= headX0 ? 1 : -1;
-    const clear0 = Math.asin(Math.min(1, (0.55 * rigEye0) / Math.max(1e-6, l0))) * DEG;
-    const clear1 = Math.asin(Math.min(1, (0.90 * rigEye0) / Math.max(1e-6, l1))) * DEG;
-    let swMod = 0;
-    const j0 = c.joints[0]!;
-    const jLast = c.joints[c.joints.length - 1]!;
-    const kp0 = set.pose[j0];
-    const kpLast = set.pose[jLast];
-    const shS = series.get(j0);
-    const wrS = series.get(jLast);
-    if (kp0 !== undefined && kpLast !== undefined && shS !== undefined && wrS !== undefined) {
-      const keySW = pictureAngle(kp0, kpLast);
-      const scanSW = pictureAngle(shS[i]!, wrS[i]!);
-      swMod = Math.max(0, Math.min(6, outSign * wrap(scanSW - keySW)));
-    }
-    const lim0 = set.turn[b0];
-    const lim1 = set.turn[b1];
-    const off0 = outSign * (clear0 + 0.5 * swMod);
-    const off1 = outSign * (clear1 + 0.5 * swMod);
-    const cl0 = lim0 !== undefined ? Math.min(Math.max(off0, lim0[0]), lim0[1]) : off0;
-    const cl1 = lim1 !== undefined ? Math.min(Math.max(off1, lim1[0]), lim1[1]) : off1;
-    return [wrap(drawn0 + cl0), wrap(drawn1 + cl1)];
+    return supportActiveAngles(set, c, i, input, gestureHead);
   };
   /**
    * #188: For a support chain in `set.support`, anchor its bones on frame `i` to `set.drawn`
@@ -138,17 +105,7 @@ export function gestureSolvers(
    * reference pose.
    */
   const solveSupportChainFrame = (set: (typeof map.alternates)[number], c: Chain, i: number): void => {
-    for (let k = 0; k < c.bones.length; k++) {
-      const b = c.bones[k]!;
-      const dr = set.drawn[b];
-      if (dr === undefined) continue;
-      const kp0 = c.joints[k] !== undefined ? set.pose[c.joints[k]!] : undefined;
-      const kp1 = c.joints[k + 1] !== undefined ? set.pose[c.joints[k + 1]!] : undefined;
-      const keyAng = kp0 !== undefined && kp1 !== undefined ? pictureAngle(kp0, kp1) : dr;
-      const raw = rawTargets.get(b)?.[i] ?? keyAng;
-      const diff = Math.max(-2.5, Math.min(2.5, 0.1 * wrap(raw - keyAng)));
-      targets.get(b)![i] = wrap(dr + diff);
-    }
+    keySupportChain(set, c, i, targets, rawTargets);
   };
   /**
    * #188 / #207: For a `set.symmetric === true` gesture set, solve its two two-bone arm chains
@@ -164,24 +121,8 @@ export function gestureSolvers(
     const S0_1 = rigPoint(rest, c1.bones[0]!);
     if (S0_0 === null || S0_1 === null) return null;
     const [cR, cL] = S0_0[0] <= S0_1[0] ? [c0, c1] : [c1, c0];
-    const [bR0, bR1] = cR.bones as [string, string];
-    const [bL0, bL1] = cL.bones as [string, string];
-    const wSpecR = cR.aim[1] === 'x' ? `${bR1}:tip` : cR.aim[1]!;
-    const wSpecL = cL.aim[1] === 'x' ? `${bL1}:tip` : cL.aim[1]!;
-    const SR0 = rigPoint(rest, bR0)!;
-    const ER0 = rigPoint(rest, bR1)!;
-    const WR0 = rigPoint(rest, wSpecR)!;
-    const SL0 = rigPoint(rest, bL0)!;
-    const EL0 = rigPoint(rest, bL1)!;
-    const WL0 = rigPoint(rest, wSpecL)!;
-    const lR0 = Math.hypot(ER0[0] - SR0[0], ER0[1] - SR0[1]);
-    const lR1 = Math.hypot(WR0[0] - ER0[0], WR0[1] - ER0[1]);
-    const lL0 = Math.hypot(EL0[0] - SL0[0], EL0[1] - SL0[1]);
-    const lL1 = Math.hypot(WL0[0] - EL0[0], WL0[1] - EL0[1]);
-    const dR0 = wrap(Math.atan2(ER0[1] - SR0[1], ER0[0] - SR0[0]) * DEG - restOf.get(bR0)!);
-    const dR1 = wrap(Math.atan2(WR0[1] - ER0[1], WR0[0] - ER0[0]) * DEG - restOf.get(bR1)!);
-    const dL0 = wrap(Math.atan2(EL0[1] - SL0[1], EL0[0] - SL0[0]) * DEG - restOf.get(bL0)!);
-    const dL1 = wrap(Math.atan2(WL0[1] - EL0[1], WL0[0] - EL0[0]) * DEG - restOf.get(bL1)!);
+    const { b0: bR0, b1: bR1, shoulder: SR0, l0: lR0, l1: lR1, d0: dR0, d1: dR1 } = symmetricArmSetup(set, cR, i, rest, restOf);
+    const { b0: bL0, b1: bL1, shoulder: SL0, l0: lL0, l1: lL1, d0: dL0, d1: dL1 } = symmetricArmSetup(set, cL, i, rest, restOf);
     const sr = posedOrigin(bR0, i);
     const sl = posedOrigin(bL0, i);
     const { hc, ed } = headFrame(sr, sl,
@@ -198,6 +139,9 @@ export function gestureSolvers(
     const turnR1 = set.turn[bR1] ?? [-20, 20];
     const turnL0 = set.turn[bL0] ?? [-20, 20];
     const turnL1 = set.turn[bL1] ?? [-20, 20];
+    if (!Number.isFinite(drawnR0 + drawnL0 - 180)) {
+      throw symmetricRefusal(set, i, `upper bones "${bR0}" and "${bL0}" draw at ${drawnR0}° and ${drawnL0}°; their combined angle must be finite`);
+    }
     const erDrawnX = SR0[0] + lR0 * Math.cos((drawnR0 + dR0) / DEG);
     const elDrawnX = SL0[0] + lL0 * Math.cos((drawnL0 + dL0) / DEG);
     let aR0_c: number;

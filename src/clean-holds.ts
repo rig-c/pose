@@ -5,11 +5,14 @@ import {
   type HoldFound,
   type Unheld,
   type Seam,
-  type Pt,
   HOLD_BLEND,
 } from './clean-model.ts';
-import { jitterOf } from './clean-filters.ts';
-import { holdMeasurements, holdSpans } from './clean-hold-spans.ts';
+import { holdSpans } from './clean-hold-spans.ts';
+import { blendHolds } from './clean-holds-blends.ts';
+import { checkedMeasurements, checkPositions, finiteHold } from './clean-holds-checks.ts';
+import { holdJitter, unheldRuns } from './clean-holds-report.ts';
+
+export { holdRegions } from './clean-holds-report.ts';
 
 /**
  * The stillness hold (#91), on the cleaned positions (after the smoothing and
@@ -84,7 +87,7 @@ export const FACE: readonly Body18[] = ['nose', 'r_eye', 'l_eye', 'r_ear', 'l_ea
 export function holdStill(series: ReadonlyMap<Body18, Series>, times: readonly number[], trunk: number, speed: number, reach: number, loop: boolean, minSeconds = HOLD_MIN_SECONDS): { held: Map<Body18, Series>; holds: HoldFound[]; unheld: Unheld[]; seams: Seam[] } {
   const n = times.length;
   const names = BODY18.filter((name) => series.has(name));
-  const measurements = holdMeasurements(series, times, trunk, speed, loop, names);
+  const measurements = checkedMeasurements(series, times, trunk, speed, reach, loop, minSeconds, names);
   const { med, secondsOf, spanOf } = measurements;
   const held = new Map<Body18, Series>();
   const holds: HoldFound[] = [];
@@ -95,48 +98,7 @@ export function holdStill(series: ReadonlyMap<Body18, Series>, times: readonly n
     // #109: the face joints (nose, eyes, ears) are held as one group — all of them or none, over the span where all of them pass.
     const group: readonly Body18[] = FACE.includes(name) ? FACE : [name];
     const spans = holdSpans(group, series, measurements, trunk, reach, minSeconds, n);
-    const out: Series = xs.map((p) => (p === null ? null : [p[0], p[1]] as Pt));
-    const inHold = (i: number) => spans.some(({ a, b, exc }) => i >= a && i <= b && (exc === null || i < exc[0] || i > exc[1]));
-    // The blends: on each frame outside a hold, the largest weight any hold of this joint gives it (the earlier hold on a tie).
-    const blend = new Map<number, { w: number; at: Pt }>();
-    const found: Array<{ a: number; b: number; exc: [number, number] | null; at: Pt; in: number[]; out: number[] }> = [];
-    for (const { a, b, exc } of spans) {
-      const { at } = spanOf(name, a, b)!;
-      const ins: number[] = [];
-      const outs: number[] = [];
-      for (let k = 1; k < HOLD_BLEND; k++) {
-        const w = (HOLD_BLEND - k) / HOLD_BLEND;
-        for (const [i, list] of [[a - k, ins], [b + k, outs]] as const) {
-          if (i < 0 || i >= n || inHold(i)) continue;
-          list.push(i);
-          const was = blend.get(i);
-          if (was === undefined || w > was.w) blend.set(i, { w, at });
-        }
-      }
-      if (exc !== null) {
-        const [e0, e1] = exc;
-        for (let k = 1; k < HOLD_BLEND; k++) {
-          const w = (HOLD_BLEND - k) / HOLD_BLEND;
-          for (const i of [e0 - 1 + k, e1 + 1 - k]) {
-            if (i < e0 || i > e1) continue;
-            const was = blend.get(i);
-            if (was === undefined || w > was.w) blend.set(i, { w, at });
-          }
-        }
-      }
-      found.push({ a, b, exc, at, in: ins, out: outs });
-    }
-    for (const { a, b, exc, at } of found) {
-      for (let i = a; i <= b; i++) {
-        if (exc !== null && i >= exc[0] && i <= exc[1]) continue;
-        if (out[i] !== null) out[i] = [at[0], at[1]];
-      }
-    }
-    for (const [i, { w, at }] of blend) {
-      const p = xs[i];
-      if (p === null || p === undefined) continue;
-      out[i] = [p[0] + w * (at[0] - p[0]), p[1] + w * (at[1] - p[1])];
-    }
+    const { out, found } = blendHolds(name, xs, spans, spanOf);
     // The seams: two holds back to back, or with a gap of under HOLD_BLEND frames, cross-fade over the
     // HOLD_BLEND + gap frames centred on the gap's centre (one.b − 2 … two.a + 2), after the blends.
     for (let q = 0; q + 1 < found.length; q++) {
@@ -144,7 +106,8 @@ export function holdStill(series: ReadonlyMap<Body18, Series>, times: readonly n
       const two = found[q + 1]!;
       const gap = two.a - one.b - 1;
       if (gap < 0 || gap >= HOLD_BLEND) continue;
-      seams.push({ joint: name, frame: two.a, step: Math.hypot(two.at[0] - one.at[0], two.at[1] - one.at[1]) / trunk, gap });
+      const step = Math.hypot(two.at[0] - one.at[0], two.at[1] - one.at[1]) / trunk;
+      seams.push({ joint: name, frame: two.a, step: finiteHold(step, `${name} frame ${two.a} seam step`), gap });
       const width = HOLD_BLEND + gap;
       for (let j = 0; j < width; j++) {
         const i = one.b - (HOLD_BLEND / 2 - 1) + j;
@@ -153,6 +116,7 @@ export function holdStill(series: ReadonlyMap<Body18, Series>, times: readonly n
         out[i] = [one.at[0] + w * (two.at[0] - one.at[0]), one.at[1] + w * (two.at[1] - one.at[1])];
       }
     }
+    checkPositions(name, out, n);
     held.set(name, out);
     for (const f of found) {
       let fastest = 0;
@@ -167,56 +131,12 @@ export function holdStill(series: ReadonlyMap<Body18, Series>, times: readonly n
         reach: spanOf(name, f.a, f.b)!.reach,
         blendIn: range(f.in),
         blendOut: range(f.out),
-        jitter: { before: jitterOf([xs.slice(f.a, f.b + 1)], false).value, after: jitterOf([out.slice(f.a, f.b + 1)], false).value },
+        jitter: { before: holdJitter(name, xs, f.a, f.b), after: holdJitter(name, out, f.a, f.b) },
       });
     }
   }
   holds.sort((x, y) => x.frames[0] - y.frames[0] || BODY18.indexOf(x.joint) - BODY18.indexOf(y.joint));
-  const unheld: Unheld[] = [];
-  for (const [a, b] of holdRegions(holds)) {
-    for (const name of names) {
-      const xs = series.get(name)!;
-      const sp = med.get(name)!;
-      const covered = (i: number) => holds.some((h) => h.joint === name && i >= h.frames[0] && i <= h.frames[1]);
-      const runs: Array<[number, number]> = [];
-      for (let i = a; i <= b; i++) {
-        if (xs[i] === null || covered(i)) continue;
-        const last = runs[runs.length - 1];
-        if (last !== undefined && last[1] === i - 1) last[1] = i;
-        else runs.push([i, i]);
-      }
-      for (const [s0, s1] of runs) {
-        let fastest: number | null = 0;
-        for (let i = s0; i <= s1; i++) {
-          const v = sp[i];
-          if (v === null || v === undefined) {
-            fastest = null;
-            break;
-          }
-          fastest = Math.max(fastest, v);
-        }
-        const r = spanOf(name, s0, s1)!;
-        const seconds = secondsOf(s0, s1);
-        if (fastest === null || fastest >= speed) unheld.push({ joint: name, frames: [s0, s1], test: 'speed', value: fastest });
-        else if (r.reach > reach) unheld.push({ joint: name, frames: [s0, s1], test: 'reach', value: r.reach });
-        else if (seconds < minSeconds - 1e-9) unheld.push({ joint: name, frames: [s0, s1], test: 'short', value: seconds });
-        else unheld.push({ joint: name, frames: [s0, s1], test: 'span', value: r.reach });
-      }
-    }
-  }
-  unheld.sort((x, y) => x.frames[0] - y.frames[0] || BODY18.indexOf(x.joint) - BODY18.indexOf(y.joint));
+  const unheld = unheldRuns(holds, names, series, measurements, speed, reach, minSeconds);
   seams.sort((x, y) => x.frame - y.frame || BODY18.indexOf(x.joint) - BODY18.indexOf(y.joint));
   return { held, holds, unheld, seams };
-}
-
-/** The regions the holds cover: their spans joined where they overlap or touch, in frame order. */
-export function holdRegions(holds: ReadonlyArray<{ frames: readonly [number, number] }>): Array<[number, number]> {
-  const spans = holds.map((h) => [h.frames[0], h.frames[1]] as [number, number]).sort((x, y) => x[0] - y[0] || x[1] - y[1]);
-  const out: Array<[number, number]> = [];
-  for (const [a, b] of spans) {
-    const last = out[out.length - 1];
-    if (last !== undefined && a <= last[1] + 1) last[1] = Math.max(last[1], b);
-    else out.push([a, b]);
-  }
-  return out;
 }

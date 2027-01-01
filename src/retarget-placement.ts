@@ -2,6 +2,8 @@ import { RANGE_GAP } from './retarget-alternates.ts';
 import { DEG, r6 } from './retarget-geometry.ts';
 import { HEAD_ANCHOR_FRAME, type GestureSolvers } from './retarget-gestures.ts';
 import type { RetargetInput } from './retarget-input.ts';
+import { reportPlacedArt } from './retarget-placement-art.ts';
+import { solveWristTurn } from './retarget-placement-solve.ts';
 import { prepareWristSpan } from './retarget-placement-span.ts';
 import { placeRaisedArm, placeSwitchGestures } from './retarget-placement-support.ts';
 import { turnLimitedTarget } from './retarget-placement-turn.ts';
@@ -11,7 +13,7 @@ import type { Pt } from './retarget-types.ts';
 import type { WorldPose } from './retarget-world.ts';
 import {
   type ArtRange, type Switch, clampArt, isRaised, measureArt,
-  overflow, RANGE_SLACK, reachLimit, runsOf, twoBone, type Switches,
+  reachLimit, type Switches,
 } from './switch.ts';
 import { wristReport, type WristJob } from './retarget-wrist-report.ts';
 import { headPlacementTest, placeSymmetricWrists } from './retarget-placement-gestures.ts';
@@ -139,10 +141,8 @@ export function placeWrists(
           const P = place.point;
           job.placed.push([(P[0] - h.centre[0]) / rigEye, (P[1] - h.centre[1]) / rigEye]);
           if (place.how !== 'in') job.short.push({ i, how: place.how, shortfall: Math.hypot(solveTarget[0] - P[0], solveTarget[1] - P[1]) / rigEye });
-          // The pose's bend side, read on the vectors the two bones carry.
-          const side: 1 | -1 = wrap(t1[i]! + d1 - (t0[i]! + d0)) >= 0 ? 1 : -1;
-          const sol = twoBone(shoulder, P, l0, l1, side);
-          if (sol.upper === null) {
+          const sol = solveWristTurn(arm, i, shoulder, place, prevUpperClampSign);
+          if (sol === null) {
             foreAsked.push(wrap(t1[i]! - (set.drawn[b1] ?? 0)));
             foreOver.push(0);
             upperAsked.push(0);
@@ -151,38 +151,17 @@ export function placeWrists(
             prevUpperClampSign = 0;
             continue;
           }
-          let a0 = wrap(sol.upper - d0);
-          let a1 = wrap(sol.fore - d1);
-          // The set's turn holds the upper arm; the forearm is then re-aimed at the placed wrist from where the held upper arm puts the elbow.
-          let held = false;
-          let tt = turn0 === undefined ? 0 : wrap(a0 - set.drawn[b0]!);
-          if (turn0 !== undefined) {
-            let cl = Math.min(Math.max(tt, turn0[0]), turn0[1]);
-            if (Math.abs(cl - tt) > RANGE_SLACK) {
-              const sign: 1 | -1 = cl < tt ? 1 : -1;
-              if (place.how === 'in' && prevUpperClampSign !== 0 && sign !== prevUpperClampSign) {
-                cl = prevUpperClampSign > 0 ? turn0[1] : turn0[0];
-                tt += prevUpperClampSign * 360;
-              }
-              held = true;
-              prevUpperClampSign = cl < tt ? 1 : -1;
-              a0 = wrap(set.drawn[b0]! + cl);
-              job.upperHeld.push(i);
-              const r = (a0 + d0) / DEG;
-              const E: Pt = [shoulder[0] + l0 * Math.cos(r), shoulder[1] + l0 * Math.sin(r)];
-              a1 = wrap(Math.atan2(P[1] - E[1], P[0] - E[0]) * DEG - d1);
-            } else {
-              prevUpperClampSign = 0;
-            }
+          const { a0, a1, held } = sol;
+          if (!Number.isFinite(a0) || !Number.isFinite(a1)) {
+            p.add(arm.chainCode, `${arm.label}, frame ${i}: wrist solve from shoulder (${shoulder}) to (${P}) with link lengths ${l0} and ${l1} gives bones "${b0}" and "${b1}" angles ${a0}° and ${a1}°; both must be finite`);
+            continue chains;
           }
-          upperAsked.push(tt);
-          upperOver.push(turn0 === undefined ? 0 : overflow(tt, turn0));
-          // A forearm the turn still holds: the re-aim failed within the art's range — ART-RANGE.
-          const asked = turn1 === undefined ? 0 : wrap(a1 - set.drawn[b1]!);
-          const over = turn1 === undefined ? 0 : overflow(asked, turn1);
-          foreAsked.push(asked);
-          foreOver.push(over);
-          if (turn1 !== undefined && over > RANGE_SLACK) a1 = wrap(set.drawn[b1]! + Math.min(Math.max(asked, turn1[0]), turn1[1]));
+          prevUpperClampSign = sol.prevUpperClampSign;
+          if (held) job.upperHeld.push(i);
+          upperAsked.push(sol.upperAsked);
+          upperOver.push(sol.upperOver);
+          foreAsked.push(sol.foreAsked);
+          foreOver.push(sol.foreOver);
           // Where the held arm leaves the wrist: the re-aimed forearm points at the placed point, but from a held
           // elbow its length need not reach it (rule 3, "cannot reach within turn").
           const r0 = (a0 + d0) / DEG;
@@ -199,25 +178,7 @@ export function placeWrists(
           t0[i] = a0;
           t1[i] = a1;
         }
-        // A held upper arm whose re-aimed forearm leaves the wrist more than HELD_MISS short of its placed point: ART-RANGE on the upper arm, with the shortfall.
-        if (turn0 !== undefined && set.symmetric !== true) {
-          for (const [a, b] of runsOf(heldMiss.map((m) => m > HELD_MISS), RANGE_GAP)) {
-            let worst = a;
-            for (let k = a; k <= b; k++) if (heldMiss[k]! > heldMiss[worst]!) worst = k;
-            const first = s.frames[0] + a;
-            const last = s.frames[0] + b;
-            art.push({ set: set.name, chain: c.name, bone: b0, frames: [first, last], seconds: r6(endOf(last) - keyTimes[first]!), maxOverflow: r3(upperOver[worst]!), turn: r3(upperAsked[worst]!), limits: turn0, clamped: true, shortfall: r3(heldMiss[worst]!), ...(up ? {} : { anchor: 'hip' as const }) });
-          }
-        }
-        if (turn1 !== undefined && set.symmetric !== true) {
-          for (const [a, b] of runsOf(foreOver.map((o) => o > RANGE_SLACK), RANGE_GAP)) {
-            let worst = a;
-            for (let k = a; k <= b; k++) if (foreOver[k]! > foreOver[worst]!) worst = k;
-            const first = s.frames[0] + a;
-            const last = s.frames[0] + b;
-            art.push({ set: set.name, chain: c.name, bone: b1, frames: [first, last], seconds: r6(endOf(last) - keyTimes[first]!), maxOverflow: r3(foreOver[worst]!), turn: r3(foreAsked[worst]!), limits: turn1, clamped: true });
-          }
-        }
+        reportPlacedArt(art, arm, input, { upperAsked, upperOver, foreAsked, foreOver, heldMiss }, HELD_MISS);
         raisedJobs.push(job);
       }
       if (set.symmetric === true) placeSymmetricWrists(set, s, raisedJobs, solveSymmetricFrame);
