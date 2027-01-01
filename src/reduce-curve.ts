@@ -13,10 +13,9 @@ const BEZIER_SIXTH = 0.16666667;
 export const REDUCE_PIECES = 10;
 
 /**
- * Copied verbatim from rig-c `src/core/animation.ts` (`bezierPolyline`, not
- * exported by `@rig-c/core/core`): the nine interior points of one channel's Bézier
- * segment, `[t1, v1, …, t9, v9]`, each float32, by forward differences. The
- * poser is the judge; this copy only lets the fit see what it will see.
+ * The forward differences follow rig-c's `bezierPolyline` in `src/core/animation.ts`.
+ * The fit checks the nine interior points `[t1, v1, …, t9, v9]` for overflow
+ * after the poser's float32 rounding.
  */
 export function bezierPolyline(t0: number, v0: number, cx1: number, cy1: number, cx2: number, cy2: number, t3: number, v3: number): number[] {
   const walk = (p0: number, p1: number, p2: number, p3: number): number[] => {
@@ -37,7 +36,12 @@ export function bezierPolyline(t0: number, v0: number, cx1: number, cy1: number,
   const ts = walk(t0, cx1, cx2, t3);
   const vs = walk(v0, cy1, cy2, v3);
   const out: number[] = [];
-  for (let i = 0; i < ts.length; i++) out.push(ts[i]!, vs[i]!);
+  for (let i = 0; i < ts.length; i++) {
+    if (!Number.isFinite(ts[i]) || !Number.isFinite(vs[i])) {
+      throw new Error(`reduce: Bézier point ${i + 1} is (${ts[i]}, ${vs[i]}), expected finite float32 coordinates`);
+    }
+    out.push(ts[i]!, vs[i]!);
+  }
   return out;
 }
 
@@ -92,14 +96,30 @@ export function pointsAt(a: ReducedKey, b: ReducedKey, channel: number, points: 
   return y0 + ((t - x0) / (points[i]! - x0)) * (points[i + 1]! - y0);
 }
 
+/** Check keys supplied directly to the sampler, including tracks with no segments. */
+function checkKey(key: ReducedKey): void {
+  if (!Number.isFinite(Math.fround(key.t))) throw new Error(`reduce: key time is ${key.t}, expected a finite float32`);
+  for (const [i, v] of key.v.entries()) {
+    if (!Number.isFinite(Math.fround(v))) throw new Error(`reduce: key at ${key.t} channel ${i} is ${v}, expected a finite float32`);
+  }
+  if (key.curve) for (const [i, v] of key.curve.entries()) {
+    if (!Number.isFinite(Math.fround(v))) throw new Error(`reduce: key at ${key.t} curve[${i}] is ${v}, expected a finite float32`);
+  }
+}
+
 /** Channel `channel` of the segment from key `a` to key `b` (`a.curve` shapes it) at `t`, as rig-c's poser evaluates it. */
 export function curveAt(a: ReducedKey, b: ReducedKey, channel: number, t: number): number {
+  checkKey(a);
+  checkKey(b);
   return pointsAt(a, b, channel, segmentPoints(a, b, channel), t);
 }
 
 /** Every channel of a whole track at each sample time: the key search (last key stored at or before `t`), then the segment. */
 export function trackAt(keys: readonly ReducedKey[], samples: readonly number[], channels: number): number[][] {
-  const stored = keys.map((k) => storedTime(k.t));
+  const stored = keys.map((k) => {
+    checkKey(k);
+    return storedTime(k.t);
+  });
   const points = keys.map((k, j) => (j + 1 < keys.length ? Array.from({ length: channels }, (_, c) => segmentPoints(k, keys[j + 1]!, c)) : []));
   let j = 0;
   return samples.map((t) => {

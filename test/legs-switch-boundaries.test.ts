@@ -246,7 +246,7 @@ test('a finite ground median cannot hide an overflowing step', () => {
   expect(() => crossing([-1e308, 1e308, 1e308])).toThrow(/LEGS_MAP: .*ground.*"r".*frame 1.*Infinity/);
 });
 
-test('the ground median itself must remain finite across opposite finite steps', () => {
+test('the ground median itself remains finite across opposite finite steps', () => {
   expect(crossing([0, -10, 0]).signal?.ground).toEqual({ r: 0, l: 0 });
-  expect(() => crossing([0, -1e308, 0])).toThrow(/LEGS_MAP: .*ground.*"r".*Infinity/);
+  expect(crossing([0, -1e308, 0]).signal?.ground).toEqual({ r: 0, l: 0 });
 });

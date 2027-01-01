@@ -54,15 +54,15 @@ export interface Reduced {
 // the fit
 // ---------------------------------------------------------------------------
 
-export const r3 = (v: number): number => {
-  const r = Math.round(v * 1000) / 1000;
+function rounded(v: number, scale: number): number {
+  // At this magnitude there are no fractional digits left, and scaling can overflow.
+  if (Math.abs(v) >= Number.MAX_SAFE_INTEGER) return v;
+  const r = Math.round(v * scale) / scale;
   return Object.is(r, -0) ? 0 : r;
-};
+}
+export const r3 = (v: number): number => rounded(v, 1000);
 /** A scale as the retarget writes one (retarget.ts `r6`). */
-export const r6 = (v: number): number => {
-  const r = Math.round(v * 1e6) / 1e6;
-  return Object.is(r, -0) ? 0 : r;
-};
+export const r6 = (v: number): number => rounded(v, 1e6);
 
 /** One track to reduce: its targets per frame (one array per frame, a value per channel) and how a frame's error is read. */
 interface Fit {
@@ -80,12 +80,13 @@ export function worstOf(frames: readonly number[], errorAt: (i: number) => numbe
   let best: { worst: number; frame: number } | null = null;
   for (const i of frames) {
     const e = errorAt(i);
+    if (!Number.isFinite(e)) throw new Error(`reduce: frame ${i} error is ${e}, expected a finite number`);
     if (best === null || e > best.worst) best = { worst: e, frame: i };
   }
   return best;
 }
 
-/** The least-squares handle values of one channel, or null when the normal equations are singular. */
+/** The least-squares handles, or null to split a singular or unrepresentable fit. */
 function solveHandles(a: ReducedKey, b: ReducedKey, channel: number, hx1: number, hx2: number, interior: readonly number[], samples: readonly number[], target: (i: number) => number): [number, number] | null {
   const model = (cy1: number, cy2: number): number[] => {
     const c = new Array<number>(a.v.length * 4).fill(0);
@@ -114,7 +115,8 @@ function solveHandles(a: ReducedKey, b: ReducedKey, channel: number, hx1: number
   });
   const det = s11 * s22 - s12 * s12;
   if (!(s11 > 0 && s22 > 0) || !(det > 1e-12 * s11 * s22)) return null;
-  return [(r1 * s22 - r2 * s12) / det, (r2 * s11 - r1 * s12) / det];
+  const handles: [number, number] = [(r1 * s22 - r2 * s12) / det, (r2 * s11 - r1 * s12) / det];
+  return handles.every(v => Number.isFinite(Math.fround(v))) ? handles : null;
 }
 
 /** A track's keys: the kept frames, then a knot at the worst frame of every span over the tolerance, until none is. */
@@ -122,7 +124,15 @@ export function fitTrack(times: readonly number[], samples: readonly number[], f
   const n = times.length;
   const channels = fit.targets[0]!.length;
   const round = fit.round ?? r3;
-  const keyOn = (i: number): ReducedKey => ({ t: times[i]!, v: fit.targets[i]!.map(round) });
+  const keyOn = (i: number): ReducedKey => {
+    const t = times[i]!;
+    if (!Number.isFinite(Math.fround(t))) throw new Error(`reduce: frame ${i} time is ${t}, expected a finite float32`);
+    const v = fit.targets[i]!.map(round);
+    for (const [c, x] of v.entries()) {
+      if (!Number.isFinite(Math.fround(x))) throw new Error(`reduce: frame ${i} channel ${c} is ${x}, expected a finite float32`);
+    }
+    return { t, v };
+  };
   const knots = [...new Set([0, n - 1, ...fit.keep])].sort((x, y) => x - y);
   const curves = new Map<number, number[]>();
   const done: number[] = [];
@@ -179,13 +189,18 @@ export function samplesOf(times: readonly number[]): number[] {
     if (!Number.isFinite(t) || (i > 0 && t <= times[i - 1]!)) throw new Error(`reduce: frame ${i} time is ${t}, expected finite, strictly increasing times`);
   }
   const samples: number[] = [times[0]!];
-  for (let i = 1; i < times.length; i++) samples.push(samples[i - 1]! + (times[i]! - times[i - 1]!));
+  for (let i = 1; i < times.length; i++) {
+    const step = times[i]! - times[i - 1]!;
+    const sample = samples[i - 1]! + step;
+    if (!Number.isFinite(sample)) throw new Error(`reduce: frame ${i} time step ${step} gives sample ${sample}, expected a finite time`);
+    samples.push(sample);
+  }
   return samples;
 }
 
 export function checkTrack(bone: string, label: string, xs: readonly number[], n: number): void {
   if (xs.length !== n) throw new Error(`reduce: bone "${bone}" has ${xs.length} ${label} value(s) for ${n} frame(s)`);
   for (const [i, x] of xs.entries()) {
-    if (!Number.isFinite(x)) throw new Error(`reduce: bone "${bone}" ${label} at frame ${i} is ${x}, expected a finite number`);
+    if (!Number.isFinite(x) || !Number.isFinite(Math.fround(x))) throw new Error(`reduce: bone "${bone}" ${label} at frame ${i} is ${x}, expected a finite float32`);
   }
 }
