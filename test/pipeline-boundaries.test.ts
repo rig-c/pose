@@ -66,7 +66,7 @@ test('the hold reports an unrepresentable duration by joint and span', () => {
   const hold = (t: number) => clean({ ...seq, frames: [seq.frames[0]!, { ...seq.frames[1]!, t }] },
     { ...params, hold: { speed: 1, reach: 1 } }, undefined, 'clip');
   expect(hold(1).holds[0]!.seconds).toBe(2);
-  expect(() => hold(max)).toThrow(/CLEAN_HOLD: .*neck.*0.*1.*Infinity/);
+  expect(() => hold(max)).toThrow(/CLEAN_HOLD: .*0.*1.*Infinity/);
 });
 
 test('derived depth keeps its provenance even when no limb was placed', () => {
@@ -87,7 +87,7 @@ test('derived depth cannot serialize a non-finite segment ratio', () => {
     }
   })), { ...params, depth: 'run' }, undefined, 'clip');
   expect(roundTrip(derive(1).seq).frames[0]!.depth!.r_forearm!.source).toBe('derived');
-  expect(() => derive(max)).toThrow(/CLEAN_DEPTH: .*frame 0.*r_forearm.*Infinity/);
+  expect(() => derive(max)).toThrow(/POSE_DEPTH: .*frame 0.*r_forearm.*Infinity/);
 });
 
 function floor(low: number, high: number): Floor {

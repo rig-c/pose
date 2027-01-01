@@ -39,48 +39,24 @@
  *
  * Pure: no clock, no randomness, no disk.
  */
-import type { Body18 } from './joints.ts';
+import { checkFrames, drawn, facingAt, jointDepth, segmentOf, type Joints } from './depth-geometry.ts';
+import { LIMBS, LIMB_NAMES, type FrameLayers, type Limb } from './depth-readings.ts';
 import { percentile, STRAIGHT_PERCENTILE } from './legs.ts';
-import { DEPTH_SEGMENT_NAMES, DEPTH_SEGMENTS, type DepthGait, type DepthSegment, type DepthSource, type FrameDepth, type Joint, type SegmentDepth } from './pose.ts';
+import { roundMeasurement } from './measurement-math.ts';
+import { DEPTH_SEGMENT_NAMES, type DepthSegment, type FrameDepth } from './pose.ts';
+import { Refusal } from './problems.ts';
+
+export { SIDE_ON, facingOf, segmentDepth } from './depth-geometry.ts';
+export {
+  LIMBS, LIMB_NAMES, depthLine, depthRecleanText, depthSourceOf, forwardShinFrames, orderText,
+  type FrameLayers, type Limb,
+} from './depth-readings.ts';
 
 /** A ratio within this band is flat (sign 0): cos 18.2° = 0.95, so a segment within about 18° of the picture plane reads flat. */
 export const FLAT_BAND: readonly [number, number] = [0.95, 1.05];
-/** The trunk is side-on when its shoulders and hips are drawn, on average, less than this many trunk lengths (neck → mid_hip) wide. */
-export const SIDE_ON = 0.1;
-/** The limbs `layers` orders, each by its segments from the trunk out. */
-export const LIMBS = {
-  r_arm: ['r_upper_arm', 'r_forearm'],
-  l_arm: ['l_upper_arm', 'l_forearm'],
-  r_leg: ['r_thigh', 'r_shin'],
-  l_leg: ['l_thigh', 'l_shin'],
-} as const satisfies Record<string, readonly [DepthSegment, DepthSegment]>;
-export type Limb = keyof typeof LIMBS;
-export const LIMB_NAMES = Object.keys(LIMBS) as Limb[];
 
-type Pt = [number, number];
-type Joints = Partial<Record<Body18, Joint>>;
-const at = (j: Joint | undefined): Pt | null => (j === undefined || j.state === 'missing' || j.at === undefined ? null : j.at);
 const kindOf = (s: DepthSegment) => s.slice(2) as 'upper_arm' | 'forearm' | 'thigh' | 'shin';
 const other = (s: DepthSegment): DepthSegment => `${s.startsWith('r_') ? 'l' : 'r'}_${s.slice(2)}` as DepthSegment;
-
-/** A segment's drawn length on a frame; null where a joint is not placed. */
-function drawn(joints: Joints, s: DepthSegment): number | null {
-  const [a, b] = DEPTH_SEGMENTS[s];
-  const pa = at(joints[a]);
-  const pb = at(joints[b]);
-  return pa === null || pb === null ? null : Math.hypot(pb[0] - pa[0], pb[1] - pa[1]);
-}
-
-/** The trunk's facing on a frame: +1 toward the camera, −1 away, 0 side-on or not placed. */
-export function facingOf(joints: Joints): -1 | 0 | 1 {
-  const p = (n: Body18) => at(joints[n]);
-  const [rs, ls, rh, lh, neck] = [p('r_shoulder'), p('l_shoulder'), p('r_hip'), p('l_hip'), p('neck')];
-  if (rs === null || ls === null || rh === null || lh === null || neck === null) return 0;
-  const trunk = Math.hypot(neck[0] - (rh[0] + lh[0]) / 2, neck[1] - (rh[1] + lh[1]) / 2);
-  if (!(trunk > 0)) return 0;
-  const width = (ls[0] - rs[0] + (lh[0] - rh[0])) / 2 / trunk;
-  return width > SIDE_ON ? 1 : width < -SIDE_ON ? -1 : 0;
-}
 
 export interface DerivedDepth {
   /** Per frame, each segment whose joints are placed. */
@@ -95,7 +71,14 @@ export interface DerivedDepth {
 
 /** Each frame's depth, derived from the picture's lengths (the table above; the same for every gait). */
 export function deriveDepth(track: readonly Joints[]): DerivedDepth {
-  const lengths = new Map(DEPTH_SEGMENT_NAMES.map((s) => [s, track.map((j) => drawn(j, s))]));
+  checkFrames(track, 'joint track');
+  const lengths = new Map(DEPTH_SEGMENT_NAMES.map((s) => [s, track.map((j, i) => {
+    const length = drawn(j, s);
+    if (length !== null && !Number.isFinite(length)) {
+      throw new Refusal([{ code: 'POSE_DEPTH', text: `frame ${i} segment "${s}" has drawn length ${length}px, expected a finite length` }]);
+    }
+    return length;
+  })]));
   const rest = {} as DerivedDepth['rest'];
   for (const k of ['upper_arm', 'forearm', 'thigh', 'shin'] as const) {
     const sides = (['r', 'l'] as const).map((side) => percentile(lengths.get(`${side}_${k}`)!.filter((v): v is number => v !== null), STRAIGHT_PERCENTILE)).filter((v) => Number.isFinite(v) && v > 0);
@@ -104,14 +87,19 @@ export function deriveDepth(track: readonly Joints[]): DerivedDepth {
   const facing = { toward: 0, away: 0, side: 0 };
   const signs = { toward: 0, away: 0, flat: 0 };
   const frames = track.map((joints, i) => {
-    const face = facingOf(joints);
+    const face = facingAt(joints, i);
     if (face === 1) facing.toward++;
     else if (face === -1) facing.away++;
     else facing.side++;
     const ratio = (s: DepthSegment): number | null => {
       const d = lengths.get(s)![i];
       const r = rest[kindOf(s)];
-      return d === null || d === undefined || r === null ? null : d / r;
+      if (d === null || r === null) return null;
+      const value = d / r;
+      if (!Number.isFinite(value)) {
+        throw new Refusal([{ code: 'POSE_DEPTH', text: `frame ${i} segment "${s}" has ratio ${value} (${d}px / ${r}px), expected a finite ratio` }]);
+      }
+      return value;
     };
     const out: FrameDepth = {};
     for (const s of DEPTH_SEGMENT_NAMES) {
@@ -137,56 +125,24 @@ export function deriveDepth(track: readonly Joints[]): DerivedDepth {
   return { frames, rest, facing, signs };
 }
 
-/** One frame's layers: the limbs nearest first, equal depths sharing a layer, and each limb's depth (px, + toward the camera). */
-export interface FrameLayers {
-  order: Limb[][];
-  depth: Partial<Record<Limb, number>>;
-}
-
-/** The depth one segment adds to its distal joint over its proximal one, px: sign × rest × √(1 − ratio²). */
-export function segmentDepth(d: SegmentDepth, length: number): number {
-  if (d.sign === 0 || !(d.ratio > 0)) return 0;
-  const r = Math.min(d.ratio, 1);
-  return d.sign * (length / d.ratio) * Math.sqrt(1 - r * r);
-}
-
 /**
  * A limb's two joint depths on one frame, px (+ toward the camera): its middle joint (the upper segment's) and its end
  * joint (the middle's plus the lower segment's), from the shoulder or hip at 0, unrounded. Null where the upper segment
  * is not named and placed; `end` null where the lower one is not (the middle joint does not need it: rig-c/pose#336).
  */
 export function limbJointDepths(joints: Joints, depth: FrameDepth, limb: Limb): { mid: number; end: number | null } | null {
+  if (!Object.hasOwn(LIMBS, limb)) {
+    throw new Refusal([{ code: 'POSE_DEPTH', text: `unknown limb "${limb}", expected one of ${LIMB_NAMES.join(', ')}` }]);
+  }
   const [upper, lower] = LIMBS[limb];
-  const du = depth[upper];
-  const dl = depth[lower];
+  const du = segmentOf(depth, upper);
+  const dl = segmentOf(depth, lower);
   const lu = drawn(joints, upper);
   const ll = drawn(joints, lower);
   if (du === undefined || lu === null) return null;
-  const mid = segmentDepth(du, lu);
-  return { mid, end: dl === undefined || ll === null ? null : mid + segmentDepth(dl, ll) };
-}
-
-/**
- * rig-c/pose#336: the frames of a derived depth on which a shin leans the way the trunk faces — the sign table before
- * #336, where a walk's foreshortened shin read forward. The table since leans it back (−facing) in both gaits, and a run's
- * never changed, so only a record a release before #336 cleaned with `--depth walk` carries one. A record with no
- * foreshortened shin reads the same under both tables and is not listed.
- */
-export function forwardShinFrames(track: readonly Joints[], frames: ReadonlyArray<{ depth?: FrameDepth }>): number[] {
-  const out: number[] = [];
-  frames.forEach((f, i) => {
-    const face = facingOf(track[i] ?? {});
-    if (face === 0) return;
-    if ((['r_shin', 'l_shin'] as const).some((s) => f.depth?.[s]?.source === 'derived' && f.depth[s]!.sign === face)) out.push(i);
-  });
-  return out;
-}
-
-/** The DEPTH_RECLEAN refusal (#336): the file, the gait it records, the frames (the first five), and what to run. */
-export function depthRecleanText(file: string, gait: DepthGait | null, frames: readonly number[]): string {
-  const shown = frames.slice(0, 5).join(', ') + (frames.length > 5 ? `, … +${frames.length - 5} more` : '');
-  const g = gait ?? 'walk';
-  return `${file} carries derived depth (clean --depth ${gait ?? '?'}) whose foreshortened shin leans forward, the way the trunk faces, on ${frames.length} frame(s) (${shown}): the sign table before rig-c/pose#336, where a walk's lifted foot read forward. --draw-order depth reads a walk at the ankle and would draw that foot in front of the supporting leg. Clean it again with this version (rig-pose clean --depth ${g}), which leans a foreshortened shin back in both gaits; a sequence cleaned with --depth run by an earlier release is read as it is (its signs did not change), and measured depth is not checked`;
+  const mid = jointDepth(du, lu, 0);
+  if (mid === null) return null;
+  return { mid, end: dl === undefined || ll === null ? null : jointDepth(dl, ll, mid) };
 }
 
 /** The limbs' front-to-back order on one frame, from its depth and its joints' drawn lengths. */
@@ -195,9 +151,10 @@ export function layersOf(joints: Joints, depth: FrameDepth): FrameLayers {
   for (const limb of LIMB_NAMES) {
     const j = limbJointDepths(joints, depth, limb);
     if (j === null || j.end === null) continue;
-    z[limb] = Math.round(((j.mid + j.end) / 2) * 100) / 100;
+    const sum = j.mid + j.end;
+    z[limb] = roundMeasurement(Number.isFinite(sum) ? sum / 2 : j.mid / 2 + j.end / 2, 2);
   }
-  const placed = LIMB_NAMES.filter((l) => z[l] !== undefined).sort((a, b) => z[b]! - z[a]! || LIMB_NAMES.indexOf(a) - LIMB_NAMES.indexOf(b));
+  const placed = LIMB_NAMES.filter((l) => Object.hasOwn(z, l)).sort((a, b) => z[b]! - z[a]! || LIMB_NAMES.indexOf(a) - LIMB_NAMES.indexOf(b));
   const order: Limb[][] = [];
   for (const l of placed) {
     const last = order[order.length - 1];
@@ -205,26 +162,4 @@ export function layersOf(joints: Joints, depth: FrameDepth): FrameLayers {
     else order.push([l]);
   }
   return { order, depth: z };
-}
-
-/** A frame's layers as text: "r_arm > l_arm = r_leg > l_leg". */
-export const orderText = (order: Limb[][]): string => order.map((g) => g.join(' = ')).join(' > ');
-
-/** The source a sequence's depth came from, or null when its frames carry none. */
-export function depthSourceOf(frames: ReadonlyArray<{ depth?: FrameDepth }>): DepthSource | null {
-  for (const f of frames) for (const d of Object.values(f.depth ?? {})) return d.source;
-  return null;
-}
-
-/**
- * retarget's DEPTH line (rig-c/pose#281): where the depth came from, on how many
- * frames the limbs were ordered, and which limb was in front alone how often.
- */
-export function depthLine(layers: readonly FrameLayers[], frames: ReadonlyArray<{ depth?: FrameDepth }>, gait: DepthGait | null): string {
-  const source = depthSourceOf(frames);
-  const from = source === null ? 'the sequence\'s depth (no segment named)' : source === 'derived' ? `the sequence's derived depth (clean --depth ${gait ?? '?'})` : 'the sequence\'s measured depth';
-  const ordered = layers.filter((l) => l.order.length > 0).length;
-  const front = LIMB_NAMES.map((limb) => `${limb} ${layers.filter((l) => l.order[0]?.length === 1 && l.order[0][0] === limb).length}`).join(', ');
-  const tied = layers.filter((l) => (l.order[0]?.length ?? 0) > 1).length;
-  return `DEPTH  layers from ${from}: the limbs ordered front to back on ${ordered} of ${layers.length} frame(s); in front alone: ${front}; tied in front on ${tied} (the report's layers)`;
 }
