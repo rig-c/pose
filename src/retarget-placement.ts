@@ -1,10 +1,11 @@
-import { descends, partBone, pointParts, rigPoint } from './map.ts';
 import { RANGE_GAP } from './retarget-alternates.ts';
-import { DEG, pictureAngle, r6 } from './retarget-geometry.ts';
+import { DEG, r6 } from './retarget-geometry.ts';
 import { HEAD_ANCHOR_FRAME, type GestureSolvers } from './retarget-gestures.ts';
 import type { RetargetInput } from './retarget-input.ts';
-import { type Anchor, r3, wrap } from './retarget-readings.ts';
-import { median } from './retarget-scale.ts';
+import { prepareWristSpan } from './retarget-placement-span.ts';
+import { placeRaisedArm, placeSwitchGestures } from './retarget-placement-support.ts';
+import { turnLimitedTarget } from './retarget-placement-turn.ts';
+import { r3, wrap } from './retarget-readings.ts';
 import type { DirectTargets } from './retarget-targets.ts';
 import type { Pt } from './retarget-types.ts';
 import type { WorldPose } from './retarget-world.ts';
@@ -25,11 +26,13 @@ import { headPlacementTest, placeSymmetricWrists } from './retarget-placement-ge
  */
 export const HELD_MISS = 0.01;
 
+const finiteOffset = ([x, y]: Pt): boolean => Number.isFinite(r6(x)) && Number.isFinite(r6(y));
+
 export function placeWrists(
   input: RetargetInput, direct: DirectTargets, world: WorldPose, sw: Switches, solvers: GestureSolvers,
 ) {
-  const { map, rest, series, p, endOf, keyTimes, secondsOf } = input;
-  const { targets, restOf } = direct;
+  const { map, rest, p, endOf, keyTimes, secondsOf } = input;
+  const { targets } = direct;
   const { posedPoint, posedOrigin } = world;
   const { headOk, hipsOk, solveHeadAnchorFrame, solveSupportActiveFrame, solveSupportChainFrame, solveSymmetricFrame } = solvers;
 
@@ -48,17 +51,11 @@ export function placeWrists(
   const raisedArt: Array<{ sw: Switch; entries: ArtRange[] }> = [];
   const raisedJobs: WristJob[] = [];
   if (headOk !== null || hipsOk !== null) {
-    /** The anchor's two rig points posed on frame i: their midpoint and their distance apart. */
-    const pairOn = (an: Anchor, i: number): { centre: Pt; dist: number } => {
-      const a = posedPoint(an.points[0], i);
-      const b = posedPoint(an.points[1], i);
-      return { centre: [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], dist: Math.hypot(b[0] - a[0], b[1] - a[1]) };
-    };
     const isChainHeadPlaced = headPlacementTest(headOk, rest);
     for (const s of sw.switches) {
       const set = map.alternates.find((a) => a.name === s.set)!;
       const art: ArtRange[] = [];
-      for (const cn of s.chains) {
+      chains: for (const cn of s.chains) {
         if (sw.chainHolds?.some((h) => h.chain === cn && h.set !== s.set && h.frames[0] <= s.frames[0] && h.frames[1] >= s.frames[1]) === true) continue;
         const c = map.chains.find((x) => x.name === cn)!;
         if (set.support?.includes(c.name) === true) {
@@ -69,28 +66,7 @@ export function placeWrists(
         const up = isChainHeadPlaced(set, c, drawn);
         const low = hipsOk !== null && set.place?.chains.includes(c.name) === true;
         if (!up && !low && headOk !== null && drawn !== undefined && isRaised(drawn) && c.bones.length >= 1 && c.joints.length >= 2) {
-          if (set.support !== undefined && c.bones.length >= 2) {
-            const t0 = targets.get(c.bones[0]!)!;
-            const t1 = targets.get(c.bones[1]!)!;
-            for (let i = s.frames[0]; i <= s.frames[1]; i++) {
-              const pair = solveSupportActiveFrame(set, c, i);
-              if (pair !== null) {
-                t0[i] = pair[0];
-                t1[i] = pair[1];
-              }
-            }
-          } else {
-            const p0 = set.pose[c.joints[0]!];
-            const p1 = set.pose[c.joints[1]!];
-            if (p0 !== undefined && p1 !== undefined) {
-              const key0 = pictureAngle(p0, p1);
-              const t0 = targets.get(c.bones[0]!)!;
-              for (let i = s.frames[0]; i <= s.frames[1]; i++) {
-                const diff = Math.max(-3, Math.min(3, wrap(t0[i]! - key0)));
-                t0[i] = wrap(drawn + diff);
-              }
-            }
-          }
+          placeRaisedArm(set, s, c, drawn, targets, solveSupportActiveFrame);
         }
         if (up && low) {
           p.add('PLACE_BOTH', `set "${set.name}" chain "${c.name}": --raised-by-head places its wrist against the head (bone "${c.bones[0]}" drawn at ${drawn}°, raised), and "place": "by-hip" against the hip (its key skeleton's wrist within one hip width of the mid-hip); a wrist is placed against one — drop "place" from the set or the flag`);
@@ -98,60 +74,12 @@ export function placeWrists(
         }
         const anchor = up ? headOk : low ? hipsOk : null;
         if (anchor === null) continue;
-        const ra = series.get(anchor.joints[0])!;
-        const rb = series.get(anchor.joints[1])!;
-        const refCentre = (i: number): Pt => [(ra[i]![0] + rb[i]![0]) / 2, (ra[i]![1] + rb[i]![1]) / 2];
-        const anchorBones = new Set([...anchor.points.flatMap((x) => pointParts(x).map(partBone))]);
-        const label = up ? `--raised-by-head: set "${set.name}" draws chain "${c.name}" raised (bone "${c.bones[0]}" at ${drawn}°)` : `"place": "by-hip": set "${set.name}" places chain "${c.name}"'s wrist against the hip`;
-        const CHAIN = up ? 'RAISED_CHAIN' : 'PLACE_CHAIN';
-        if (c.bones.length !== 2) {
-          p.add(CHAIN, `${label}, and the chain has ${c.bones.length} bone(s); the wrist is placed by a two-bone solve, so it must have two (upper arm, forearm)`);
-          continue;
-        }
-        if (c.reach || c.aim.some((x) => x.includes('>'))) {
-          p.add(CHAIN, `${label}, and it aims ${JSON.stringify(c.aim)}${c.reach ? ' with "reach"' : ''}; the solve turns each bone about its own origin toward the next point, so each must aim "x" or at one point`);
-          continue;
-        }
-        const [b0, b1] = c.bones as [string, string];
-        const moved = [...anchorBones].filter((h) => h === b0 || h === b1 || descends(rest, h, b0));
-        if (moved.length > 0) {
-          p.add(CHAIN, up ? `${label}, and the head's eye point ${moved.map((h) => `"${h}"`).join(', ')} turns with it; the wrist cannot be placed against a head the arm moves` : `${label}, and the hip point ${moved.map((h) => `"${h}"`).join(', ')} turns with it; the wrist cannot be placed against a hip the arm moves`);
-          continue;
-        }
-        const wristSpec = c.aim[1] === 'x' ? `${b1}:tip` : c.aim[1]!;
-        if (c.aim[1] === 'x' && !(rest.get(b1)!.length > 1e-9)) {
-          p.add(CHAIN, `${label}, and its last bone "${b1}" aims "x" with no length; its wrist (the tip) is its origin, so there is nothing to place`);
-          continue;
-        }
-        const wristOf = (i: number): Pt => posedPoint(wristSpec, i);
-        const refWrist = series.get(c.joints[2]!)!;
-        // The unit, each side's median over the span (HQ's ruling).
-        const span: number[] = [];
-        for (let i = s.frames[0]; i <= s.frames[1]; i++) span.push(i);
-        const refEye = median(span.map((i) => Math.hypot(rb[i]![0] - ra[i]![0], rb[i]![1] - ra[i]![1])));
-        const rigEye = median(span.map((i) => pairOn(anchor, i).dist));
-        if (!Number.isFinite(refEye) || !Number.isFinite(rigEye)) {
-          p.add(up ? 'RAISED_EYES' : 'PLACE_HIPS', `${label}: over frames ${s.frames[0]}–${s.frames[1]} the median ${up ? 'eye distance' : 'hip width'} is ${refEye}px in the reference and ${rigEye} units on the rig; both must be finite`);
-          continue;
-        }
-        if (!(refEye > 1e-9) || !(rigEye > 1e-9)) {
-          if (up) p.add('RAISED_EYES', `${label}: over frames ${s.frames[0]}–${s.frames[1]} the median eye distance is ${refEye > 1e-9 ? `${rigEye} units on the rig (points "${anchor.points[0]}", "${anchor.points[1]}")` : `${refEye}px in the reference (${anchor.joints[0]}, ${anchor.joints[1]})`}; an eye distance of 0 is no unit`);
-          else p.add('PLACE_HIPS', `${label}: over frames ${s.frames[0]}–${s.frames[1]} the median hip width is ${refEye > 1e-9 ? `${rigEye} units on the rig (points "${anchor.points[0]}", "${anchor.points[1]}")` : `${refEye}px in the reference (${anchor.joints[0]}, ${anchor.joints[1]})`}; a hip width of 0 is no unit`);
-          continue;
-        }
-        // The rig's own lengths, and each bone's aim against the vector it carries, at setup.
-        const S0 = rigPoint(rest, b0)!;
-        const E0 = rigPoint(rest, b1)!;
-        const W0 = rigPoint(rest, wristSpec)!;
-        const l0 = Math.hypot(E0[0] - S0[0], E0[1] - S0[1]);
-        const l1 = Math.hypot(W0[0] - E0[0], W0[1] - E0[1]);
-        const d0 = wrap(Math.atan2(E0[1] - S0[1], E0[0] - S0[0]) * DEG - restOf.get(b0)!);
-        const d1 = wrap(Math.atan2(W0[1] - E0[1], W0[0] - E0[0]) * DEG - restOf.get(b1)!);
-        const t0 = targets.get(b0)!;
-        const t1 = targets.get(b1)!;
-        const turn0 = set.turn[b0];
-        const turn1 = set.turn[b1];
-        const job: WristJob = { anchor, sw: s, chain: c, wrist: wristOf, before: [], reference: [], placed: [], refEye, rigEye, short: [], upperHeld: [], l0, l1, farthest: 0 };
+        const arm = prepareWristSpan(input, direct, posedPoint, set, s, c, anchor, up, drawn);
+        if (arm === null) continue;
+        const {
+          job, span, pairOn, refCentre, refWrist, wristOf, refEye, rigEye,
+          b0, b1, l0, l1, d0, d1, t0, t1, turn0, turn1,
+        } = arm;
         /** Per frame of the span: the forearm's art turn the re-aim asked, and how far past its turn. */
         const foreAsked: number[] = [];
         const foreOver: number[] = [];
@@ -163,19 +91,29 @@ export function placeWrists(
         if (isHeadAnchored) job.saturated = [];
         let prevUpperClampSign: -1 | 0 | 1 = 0;
         for (const i of span) {
-          const h = pairOn(anchor, i);
+          const h = pairOn(i);
           const rc = refCentre(i);
           // The reference's wrist from its head centre, in its eye distances, y turned up.
           const ref: Pt = [(refWrist[i]![0] - rc[0]) / refEye, -(refWrist[i]![1] - rc[1]) / refEye];
           const w = wristOf(i);
+          const before: Pt = [(w[0] - h.centre[0]) / rigEye, (w[1] - h.centre[1]) / rigEye];
+          if (!finiteOffset(ref) || !finiteOffset(before)) {
+            p.add(arm.chainCode, `${arm.label}, frame ${i}: reference (${ref}) and rig (${before}) wrist offsets must be finite at report precision`);
+            continue chains;
+          }
           job.reference.push(ref);
-          job.before.push([(w[0] - h.centre[0]) / rigEye, (w[1] - h.centre[1]) / rigEye]);
+          job.before.push(before);
           const shoulder = posedOrigin(b0, i);
           if (isHeadAnchored) {
             const ha = solveHeadAnchorFrame(set, c, i);
             if (ha !== null) {
               job.farthest = Math.max(job.farthest, Math.hypot(ha.targetTip[0] - shoulder[0], ha.targetTip[1] - shoulder[1]));
-              job.placed.push([(ha.placedTip[0] - h.centre[0]) / rigEye, (ha.placedTip[1] - h.centre[1]) / rigEye]);
+              const placed: Pt = [(ha.placedTip[0] - h.centre[0]) / rigEye, (ha.placedTip[1] - h.centre[1]) / rigEye];
+              if (!finiteOffset(placed) || !Number.isFinite(r6(job.farthest))) {
+                p.add(arm.chainCode, `${arm.label}, frame ${i}: anchored wrist offset (${placed}) and reach ${job.farthest} must be finite at report precision`);
+                continue chains;
+              }
+              job.placed.push(placed);
               if (ha.upperHeld) job.upperHeld.push(i);
               if (ha.saturated) job.saturated!.push({ frame: i, residual: r3(ha.residual) });
               const tt0 = turn0 === undefined ? 0 : wrap(ha.a0 - set.drawn[b0]!);
@@ -191,45 +129,12 @@ export function placeWrists(
             }
           }
           const target: Pt = [h.centre[0] + ref[0] * rigEye, h.centre[1] + ref[1] * rigEye];
-          let solveTarget: Pt = target;
-          if (up && l0 / rigEye <= 3.5 && (turn0 !== undefined || turn1 !== undefined)) {
-            const side0: 1 | -1 = wrap(t1[i]! + d1 - (t0[i]! + d0)) >= 0 ? 1 : -1;
-            const place0 = reachLimit(h.centre, solveTarget, shoulder, l0, l1);
-            const sol0 = twoBone(shoulder, place0.point, l0, l1, side0);
-            if (sol0.upper !== null) {
-              let a0Cl = wrap(sol0.upper - d0);
-              let a1Cl = wrap(sol0.fore - d1);
-              if (turn0 !== undefined && set.drawn[b0] !== undefined) {
-                const tt0 = wrap(a0Cl - set.drawn[b0]!);
-                let cl0 = Math.min(Math.max(tt0, turn0[0]), turn0[1]);
-                if (Math.abs(cl0 - tt0) > RANGE_SLACK) {
-                  const sign0: 1 | -1 = cl0 < tt0 ? 1 : -1;
-                  if (place0.how === 'in' && prevUpperClampSign !== 0 && sign0 !== prevUpperClampSign) {
-                    cl0 = prevUpperClampSign > 0 ? turn0[1] : turn0[0];
-                  }
-                  a0Cl = wrap(set.drawn[b0]! + cl0);
-                  const r0Cl = (a0Cl + d0) / DEG;
-                  const ECl: Pt = [shoulder[0] + l0 * Math.cos(r0Cl), shoulder[1] + l0 * Math.sin(r0Cl)];
-                  a1Cl = wrap(Math.atan2(place0.point[1] - ECl[1], place0.point[0] - ECl[0]) * DEG - d1);
-                }
-              }
-              if (turn1 !== undefined && set.drawn[b1] !== undefined) {
-                const asked1 = wrap(a1Cl - set.drawn[b1]!);
-                if (overflow(asked1, turn1) > RANGE_SLACK) {
-                  a1Cl = wrap(set.drawn[b1]! + Math.min(Math.max(asked1, turn1[0]), turn1[1]));
-                }
-              }
-              const r0Cl = (a0Cl + d0) / DEG;
-              const r1Cl = (a1Cl + d1) / DEG;
-              const WCl: Pt = [shoulder[0] + l0 * Math.cos(r0Cl) + l1 * Math.cos(r1Cl), shoulder[1] + l0 * Math.sin(r0Cl) + l1 * Math.sin(r1Cl)];
-              const miss0 = Math.hypot(place0.point[0] - WCl[0], place0.point[1] - WCl[1]) / rigEye;
-              if (miss0 > 0.86) {
-                const k = (0.86 * rigEye) / Math.hypot(place0.point[0] - WCl[0], place0.point[1] - WCl[1]);
-                solveTarget = [WCl[0] + (place0.point[0] - WCl[0]) * k, WCl[1] + (place0.point[1] - WCl[1]) * k];
-              }
-            }
-          }
+          const solveTarget = turnLimitedTarget(arm, i, h.centre, shoulder, target, prevUpperClampSign);
           job.farthest = Math.max(job.farthest, Math.hypot(solveTarget[0] - shoulder[0], solveTarget[1] - shoulder[1]));
+          if (!Number.isFinite(r6(job.farthest))) {
+            p.add(arm.chainCode, `${arm.label}, frame ${i}: wrist target (${solveTarget}) from shoulder (${shoulder}) gives reach ${job.farthest}; required a finite distance at report precision`);
+            continue chains;
+          }
           const place = reachLimit(h.centre, solveTarget, shoulder, l0, l1);
           const P = place.point;
           job.placed.push([(P[0] - h.centre[0]) / rigEye, (P[1] - h.centre[1]) / rigEye]);
@@ -320,47 +225,7 @@ export function placeWrists(
       if (art.length > 0) raisedArt.push({ sw: s, entries: art });
     }
   }
-  // #188 / #191: Even without --raised-by-head, apply symmetric normalisation, support-arm anchoring, and head-anchored IK on each switch's span.
-  for (const s of sw.switches) {
-    const set = map.alternates.find((a) => a.name === s.set)!;
-    if (set.symmetric === true && headOk === null && hipsOk === null) {
-      for (let i = s.frames[0]; i <= s.frames[1]; i++) solveSymmetricFrame(set, i);
-    }
-    if (set.anchor !== undefined && headOk === null && hipsOk === null && HEAD_ANCHOR_FRAME !== 'off') {
-      for (const cn of set.anchor) {
-        if (!s.chains.includes(cn)) continue;
-        const c = map.chains.find((x) => x.name === cn);
-        if (!c || c.bones.length < 2) continue;
-        const t0 = targets.get(c.bones[0]!)!;
-        const t1 = targets.get(c.bones[1]!)!;
-        for (let i = s.frames[0]; i <= s.frames[1]; i++) {
-          const ha = solveHeadAnchorFrame(set, c, i);
-          if (ha !== null) {
-            t0[i] = ha.a0;
-            t1[i] = ha.a1;
-          }
-        }
-      }
-    }
-    if (set.support !== undefined) {
-      for (const cn of s.chains) {
-        const c = map.chains.find((x) => x.name === cn)!;
-        if (set.support.includes(c.name)) {
-          for (let i = s.frames[0]; i <= s.frames[1]; i++) solveSupportChainFrame(set, c, i);
-        } else if (headOk === null && hipsOk === null && c.bones.length >= 2) {
-          const t0 = targets.get(c.bones[0]!)!;
-          const t1 = targets.get(c.bones[1]!)!;
-          for (let i = s.frames[0]; i <= s.frames[1]; i++) {
-            const pair = solveSupportActiveFrame(set, c, i);
-            if (pair !== null) {
-              t0[i] = pair[0];
-              t1[i] = pair[1];
-            }
-          }
-        }
-      }
-    }
-  }
+  placeSwitchGestures(map, targets, sw, solvers);
   p.throwIfAny();
   // The art turn of every span; a raised chain's bones were held by the solve, and only its re-aimed forearm is listed (above).
   const measured = measureArt(sw.switches, map, targets, endOf, keyTimes, RANGE_GAP);

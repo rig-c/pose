@@ -1,91 +1,16 @@
 import {
-  afterEach,
-  describe,
-  expect,
-  test,
-  cpSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-  join,
-  poseRawAnimation,
-  type RawBone,
-  ROOT,
-  CLI,
-  MUTANTS,
-  DEG,
-  RAD,
-  ORIGIN_TOL,
-  SLOW,
-  type Pt,
-  wrap,
-  made,
-  type BoneSpec,
-  type RigOpts,
-  type ChainSpec,
-  baseChains,
-  baseMap,
-  type Motion,
-  BASE,
-  dir,
-  positions,
-  type JointsDoc,
-  poseDoc,
-  type Ran,
-  cli,
-  type Case,
-  setup,
-  retarget,
-  fails,
-  linesOf,
-  documentedReport,
-  loadBuild,
-  byName,
-  motionOf,
+  afterEach, describe, expect, test, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
+  writeFileSync, join, poseRawAnimation, type RawBone, ROOT, CLI, MUTANTS, DEG, ORIGIN_TOL, SLOW,
+  type Pt, wrap, made, type ChainSpec, baseChains, type Motion, BASE, positions, poseDoc, type Ran,
+  type Case, setup, retarget, linesOf, documentedReport, loadBuild, byName, motionOf,
 } from './retarget-fixture.ts';
+import { RIG, ON, RIG_SHOULDER, handMotion, CLASP, set, mapOf } from './retarget-placement-hip-fixture.ts';
 
 afterEach(() => {
   for (const d of made.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
 describe('"place": "by-hip" (#93): a hand that meets the body placed by its offset from the hip, in hip widths', () => {
-  /**
-   * The stick rig's hips are its legs' roots, 30 units apart at (∓15, 300): the mid-hip (0, 300), its right
-   * shoulder at (−30, 440), the arm 70 + 60. The pose's hips are 30 px apart too, but its trunk is 100 px against
-   * the rig's 150 and its arm 60 + 50: the pose's angles put the rig's hand far from where the reference's is
-   * against the hip. The right wrist meets the body on frames 4–11 (the set's key skeleton) and is up elsewhere.
-   */
-  const RIG: RigOpts = { extra: { sleeve_r0: { seg_low: { image: 'seg.png', x: 30, y: 0, rotation: -90 } } } };
-  const ON = (i: number) => i >= 4 && i <= 11;
-  const RIG_SHOULDER: Pt = [-30, 440];
-  /** The pose's right shoulder, and its mid-hip, picture px (the trunk stands still at 90°, the hip does not travel). */
-  const SHOULDER: Pt = [180, 300];
-  const MID: Pt = [200, 400];
-  /** The pose's right arm angles that put its wrist at mid-hip + w (px, y up), the elbow out to the side. */
-  const armTo = (w: Pt): { ru: number; rf: number } => {
-    const v: Pt = [MID[0] + w[0] - SHOULDER[0], SHOULDER[1] - (MID[1] - w[1])];
-    const d = Math.hypot(v[0], v[1]);
-    const th = Math.atan2(v[1], v[0]) * DEG;
-    const al = Math.acos((60 * 60 + d * d - 50 * 50) / (2 * 60 * d)) * DEG;
-    const ru = th - al;
-    const e: Pt = [60 * Math.cos(ru * RAD), 60 * Math.sin(ru * RAD)];
-    return { ru, rf: Math.atan2(v[1] - e[1], v[0] - e[0]) * DEG };
-  };
-  /** The wrist at mid-hip + w(i) on the span, raised (30°, 50°) elsewhere. */
-  const handMotion = (w: (i: number) => Pt): Motion => ({ ...BASE, trunk: () => 90, hip: () => [0, 0], ru: (i) => (ON(i) ? armTo(w(i)).ru : 30), rf: (i) => (ON(i) ? armTo(w(i)).rf : 50) });
-  /** In front of the hips: (−0.6, 0.6) hip widths on frame 8, drifting. */
-  const CLASP = handMotion((i) => [-18 + (i - 8) * 0.8, 18 - (i - 8) * 0.4]);
-  /** The set's key skeleton: frame 8 of the motion at twice the scale, elsewhere; the hips are in it. */
-  const keySkeleton = (m: Motion): Record<string, Pt> => {
-    const p = positions(m, 8);
-    const at = (q: Pt): Pt => [1000 + 2 * (q[0] - 200), 1000 + 2 * (q[1] - 400)];
-    return Object.fromEntries(['r_shoulder', 'r_elbow', 'r_wrist', 'r_hip', 'l_hip'].map((j) => [j, at(p[j]!)]));
-  };
-  const set = (m: Motion, o: Record<string, unknown> = {}): Record<string, unknown> => ({ name: 'clasp', slots: { sleeve_r0: 'seg_low' }, chains: ['arm_r'], pose: keySkeleton(m), place: 'by-hip', ...o });
-  const mapOf = (sets: Array<Record<string, unknown>>, chains: ChainSpec[] = baseChains()): Record<string, unknown> => ({ ...baseMap(), chains, alternates: sets });
   /** The reference's wrist − mid-hip on frame i, in `width` px (picture y turned up). */
   const refOffset = (m: Motion, i: number, width = 30): Pt => {
     const p = positions(m, i);
@@ -291,96 +216,5 @@ describe('"place": "by-hip" (#93): a hand that meets the body placed by its offs
     expect(r.status).toBe(0);
     expect(linesOf(r, 'BY-HIP')).toEqual(['BY-HIP none — no set with "place": "by-hip" showed; no key moved']);
     expect(readFileSync(a.out).equals(first)).toBe(true);
-  }, SLOW);
-
-  test('MAP_ALT_PLACE: a placement other than "by-hip", a key skeleton without a hip or the wrist, hips that meet, or no wrist within one hip width — refused by name', () => {
-    const without = (...js: string[]): Record<string, Pt> => {
-      const k = keySkeleton(CLASP);
-      for (const j of js) delete k[j];
-      return k;
-    };
-    const far = keySkeleton(CLASP);
-    far.r_wrist = [far.r_hip![0] - 80, far.r_hip![1]];
-    const met = keySkeleton(CLASP);
-    met.l_hip = [met.r_hip![0], met.r_hip![1]];
-    for (const [o, says] of [
-      [{ place: 'by-head' }, '"place" is "by-head"; the one placement a set may ask for is "by-hip"'],
-      [{ pose: without('l_hip') }, 'its "pose" has no "l_hip"'],
-      [{ pose: without('r_hip') }, 'its "pose" has no "r_hip"'],
-      [{ pose: without('r_hip', 'l_hip') }, 'its "pose" has no "r_hip" or "l_hip"'],
-      [{ pose: without('r_wrist') }, 'its "pose" has no "r_wrist", the wrist of chain "arm_r"'],
-      [{ pose: met }, 'its "pose" puts r_hip and l_hip at the same point'],
-      [{ pose: far }, 'its "pose" puts no wrist within one hip width of the mid-hip (chain "arm_r" r_wrist '],
-    ] as const) {
-      const c = setup({ rig: RIG, map: mapOf([set(CLASP, o)]), pose: poseDoc(CLASP) });
-      const r = retarget(c);
-      expect(r.status).toBe(1);
-      expect(fails(r).some((l) => l.includes('MAP_ALT_PLACE') && l.includes('set "clasp"') && l.includes(says))).toBe(true);
-      expect(existsSync(c.out)).toBe(false);
-      // Control: the same key skeleton without "place" — a hip missing is no refusal there (the chains do not use it).
-      if ('pose' in o && !says.includes('r_wrist')) {
-        writeFileSync(c.map, JSON.stringify(mapOf([set(CLASP, { ...o, place: undefined })]), null, 2));
-        expect(retarget(c).status).toBe(0);
-      }
-    }
-    // Control: the clasp's own key skeleton is read.
-    const c = setup({ rig: RIG, map: mapOf([set(CLASP)]), pose: poseDoc(CLASP) });
-    expect(retarget(c).status).toBe(0);
-  }, SLOW);
-
-  test('PLACE_HIP: a map with neither a hip line aimed "a>b" nor two chains from the hips is refused; nothing written', () => {
-    const noLegs = baseChains().filter((c) => !c.name.startsWith('leg'));
-    const c = setup({ rig: RIG, map: mapOf([set(CLASP)], noLegs), pose: poseDoc(CLASP) });
-    const r = retarget(c);
-    expect(r.status).toBe(1);
-    expect(fails(r)).toHaveLength(1);
-    expect(fails(r)[0]).toStartWith('FAIL  PLACE_HIP: "place": "by-hip" places a wrist against the hip in hip widths');
-    expect(fails(r)[0]).toEndWith('the map has neither (no chain starts at r_hip or l_hip)');
-    expect(existsSync(c.out)).toBe(false);
-    // Control: the same map without "place" runs.
-    writeFileSync(c.map, JSON.stringify(mapOf([set(CLASP, { place: undefined })], noLegs), null, 2));
-    expect(retarget(c).status).toBe(0);
-  }, SLOW);
-
-  test('PLACE_HIPS: a reference whose hips meet over the span (no unit) is refused', () => {
-    const together = (i: number, j: JointsDoc): void => {
-      if (!ON(i)) return;
-      const r = j.r_hip!.at as Pt;
-      const l = j.l_hip!.at as Pt;
-      const mid: Pt = [(r[0] + l[0]) / 2, (r[1] + l[1]) / 2];
-      j.r_hip = { state: 'observed', at: mid, score: 0.9 };
-      j.l_hip = { state: 'observed', at: [mid[0], mid[1]], score: 0.9 };
-    };
-    const c = setup({ rig: RIG, map: mapOf([set(CLASP)], baseChains().map((x) => (x.name.startsWith('leg') ? { ...x, bend: 'free' } : x))), pose: poseDoc(CLASP, together) });
-    const r = retarget(c);
-    expect(r.status).toBe(1);
-    expect(fails(r).some((l) => l.startsWith('FAIL  PLACE_HIPS: "place": "by-hip": set "clasp" places chain "arm_r"\'s wrist against the hip: over frames 4–11 the median hip width is 0px in the reference (r_hip, l_hip)'))).toBe(true);
-    expect(existsSync(c.out)).toBe(false);
-  }, SLOW);
-
-  test('PLACE_CHAIN: a placed chain the two-bone solve cannot turn is refused', () => {
-    const chains = baseChains().map((x) => (x.name === 'arm_r' ? { ...x, aim: ['x', 'sleeve_r1>sleeve_r1:tip'] } : x));
-    const c = setup({ rig: RIG, map: mapOf([set(CLASP)], chains), pose: poseDoc(CLASP) });
-    const r = retarget(c);
-    expect(r.status).toBe(1);
-    expect(fails(r).some((l) => l.startsWith('FAIL  PLACE_CHAIN: "place": "by-hip": set "clasp" places chain "arm_r"\'s wrist against the hip, and it aims ["x","sleeve_r1>sleeve_r1:tip"]'))).toBe(true);
-    // Control: without "place" the same aims run.
-    writeFileSync(c.map, JSON.stringify(mapOf([set(CLASP, { place: undefined })], chains), null, 2));
-    expect(retarget(c).status).toBe(0);
-  }, SLOW);
-
-  test('PLACE_BOTH: with --raised-by-head, a chain drawn raised that "by-hip" also places is refused', () => {
-    const head = (b: BoneSpec[]): BoneSpec[] => [...b, { name: 'head', parent: 'neck', x: 0, y: 20 }, { name: 'eye_r', parent: 'head', x: -6, y: 10 }, { name: 'eye_l', parent: 'head', x: 6, y: 10 }];
-    const rig: RigOpts = { ...RIG, bones: head };
-    const chains = [...baseChains(), { name: 'head', bones: ['head'], joints: ['r_eye', 'l_eye'], aim: ['eye_r>eye_l'] }];
-    const c = setup({ rig, map: mapOf([set(CLASP, { drawn: { sleeve_r0: 100 } })], chains), pose: poseDoc(CLASP) });
-    const r = retarget(c, ['--raised-by-head']);
-    expect(r.status).toBe(1);
-    expect(fails(r).some((l) => l.startsWith('FAIL  PLACE_BOTH: set "clasp" chain "arm_r": --raised-by-head places its wrist against the head'))).toBe(true);
-    expect(existsSync(c.out)).toBe(false);
-    // Control: without the flag, "by-hip" alone places it.
-    const ok = retarget(c);
-    expect(ok.status).toBe(0);
-    expect(linesOf(ok, 'BY-HIP')).toHaveLength(1);
   }, SLOW);
 });
