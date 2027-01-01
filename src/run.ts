@@ -5,7 +5,7 @@
  * and write — only when every check passed.
  */
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { cleanLine, cleanSummaryLine } from './clean.ts';
@@ -18,22 +18,25 @@ import type { JointMap, Rest } from './map.ts';
 import { madeLine } from './outdir.ts';
 import { Refusal } from './problems.ts';
 import { PROVENANCE_FILE, provenanceText } from './provenance.ts';
-import { reduceKeys, reduceScale, SCALE_REDUCE, smoothTrunk, type ReduceBone, type Reduced, type ReduceRow } from './reduce.ts';
+import { reduceScale, SCALE_REDUCE, smoothTrunk, type Reduced, type ReduceRow } from './reduce.ts';
 import { reportRenderDomain, writeReport } from './report.ts';
-import { nodLine, type retarget, type MotionTrack, type ScaleBand, type ScaleFit } from './retarget.ts';
+import { nodLine, type retarget, type ScaleBand, type ScaleFit } from './retarget.ts';
 import { buildInto, gate } from './rigc.ts';
 import { scalePairWarning } from './scalepair.ts';
 import { measureDepthScaleLanding, measureLanding, poseFrames } from './verify.ts';
-import { cameraLine, writeCamera } from './run-camera.ts';
-import { boundText, describeFeet, legBonesOf, legRangeLine, pxPair, shiftText, stanceUnitLine, type StanceUnit } from './run-feet.ts';
+import { cameraLine } from './run-camera.ts';
+import { reduceDenseTracks } from './run-dense.ts';
+import { describeFeet, legBonesOf, shiftText, type StanceUnit } from './run-feet.ts';
 import { gateMotion } from './run-gate.ts';
 import { assertReportInputs, readRunInputs, unreadMotionHint, unreadMotionLine } from './run-inputs.ts';
 import { measureBuild } from './run-measure.ts';
 import { resolveDrawOrder } from './run-order.ts';
+import { resolvedOptions, writeOutputs } from './run-output.ts';
 import { describeRetarget } from './run-readings.ts';
 import { readRender } from './run-render.ts';
 import { indexTracks, reduceScaledTracks } from './run-scaled-tracks.ts';
 import { solvePose } from './run-solve.ts';
+import { formatStance } from './run-stance.ts';
 import { gateLine, summaryLines } from './run-summary.ts';
 import { ankleDriftLine, chainsText, describeReduction, footReduce, heldLine, holdParents, legTolerance, supportFrames, type AnkleDrift } from './run-tolerances.ts';
 import { composeTracks } from './run-tracks.ts';
@@ -73,7 +76,7 @@ export function runRetarget(a: RetargetArgs, log: (line: string) => void): RunRe
   };
   const inputs = readRunInputs(a);
   const {
-    report, makeDirs, input, base, idleName, fragment, rigSnapshot, mapSnapshot, poseSnapshot,
+    report, makeDirs, input, base, fragment, rigSnapshot, mapSnapshot, poseSnapshot,
     map, shadeSelection, seq, frames, layout, contactKeysSnapshot, shoulder, depthScale, times,
   } = inputs;
   let { reduceOf } = inputs;
@@ -167,8 +170,7 @@ export function runRetarget(a: RetargetArgs, log: (line: string) => void): RunRe
 
     assertReportInputs([rigSnapshot,mapSnapshot,poseSnapshot]);
     if (shoulder !== null) assertReportInputs(shoulder.snapshots);
-    // Every retarget option as resolved: the report's `options`, and with the name the build record's `flags` (#270).
-    const options = { ...(shoulder === null ? {} : { shoulderLift: a.shoulderLiftFile }), minScore: a.minScore, flip: a.flip, short: a.short, bends: a.bends, bendTolerance: a.bendTolerance, switchTolerance: a.switchTolerance, switchMin: a.switchMin, switchAt: a.switchAt, profile: a.profile, legScale: a.legScale ?? 'off', ...(a.depthScale === undefined ? {} : { depthScale: a.depthScale }), ...(a.depthShade === undefined ? {} : { depthShade: a.depthShade, depthShadeChains: shadeSelection!.chains }), plantFeet: a.plantFeet === true, stance: a.stance ?? 'off', floor: a.floor ?? null, raisedByHead: a.raisedByHead === true, idle: idleName, carryIdle: a.carryIdle === true, merge: a.merge ?? null, reduce: a.reduce ?? 'off', ...(a.reduceChains === undefined ? {} : { reduceChains: a.reduceChains }), reduceHip: a.reduceHip ?? 'off', ...(a.reduceKeepPlanted === true ? { reduceKeepPlanted: true } : {}), ...(a.drawOrder !== undefined ? { drawOrder: a.drawOrder } : {}), ...(a.contactKeysFile !== undefined ? { contactKeys: a.contactKeysFile } : {}), ...(a.clothTrackFile !== undefined ? { clothTrack: a.clothTrackFile } : {}), ...(a.clothWindows !== undefined ? { clothWindows: a.clothWindows.map((w) => `${w.from}-${w.to}`).join(',') } : {}), ...(a.skirtSlots !== undefined ? { skirtSlots: a.skirtSlots } : {}) };
+    const options = resolvedOptions(inputs);
     const reportText = writeReport({
         spec: 'rig-pose-report/1',
         ...(shoulderReport === null ? {} : { shoulderLift: shoulderReport }),
@@ -278,14 +280,7 @@ export function runRetarget(a: RetargetArgs, log: (line: string) => void): RunRe
       mkdirSync(dir, { recursive: true });
       tell(madeLine(dir, flags));
     }
-    writeFileSync(a.out, `${JSON.stringify(motion, null, 2)}\n`);
-    writeCamera(a, input, seq, r);
-    if (a.render !== undefined && f.meshes !== null && f.frames !== '') {
-      rmSync(a.render, { recursive: true, force: true });
-      cpSync(f.frames, a.render, { recursive: true });
-    }
-    const previous = existsSync(report) ? statSync(report).mtime : null;
-    writeFileSync(report, reportText);
+    const previous = writeOutputs(inputs, solved, gated, f, reportText);
 
     if (output === 'summary') for (const l of summaryLines({ gate: gateText, feet: feetReading, stance: r.stance, jitter, landings, times: r.times })) tell(`  ${l}`);
     if (a.camera !== undefined) tell(`  wrote ${a.camera} — camera track (${r.figureScale.frames.length} frames)`);
@@ -340,22 +335,10 @@ function reduceTracks(r: ReturnType<typeof retarget>, map: JointMap, rest: Rest,
     }
   }
   const tracks = indexTracks(r, rest, mapped);
-  const { above, rotate, scalex, under, dense } = tracks;
+  const { rotate, scalex, under } = tracks;
   // #283: a bone whose chain --reduce names carries its own tolerance; every other takes the run's.
   const own = (b: string): { tolerance?: number } => (tolOf(b) === tolerance ? {} : { tolerance: tolOf(b) });
-  const bones: ReduceBone[] = [...rotate.values()].filter((tr) => !under(tr.bone)).map((tr) => ({ bone: tr.bone, above: above(tr.bone), dense: dense.get(tr.bone)!, keep: keep.get(tr.bone) ?? new Set<number>(), ...own(tr.bone) }));
-  const hipTrack = r.origin === null || hipTolerance === undefined ? undefined : r.animation.tracks.find((tr): tr is MotionTrack => 'bone' in tr && tr.property === 'translate' && tr.bone === r.origin!.bone && tr.keys.every((k) => k.ease === undefined));
-  const parent = hipTrack === undefined ? null : rest.get(hipTrack.bone)!.parent;
-  const pm = parent === null ? null : rest.get(parent)!;
-  const out = reduceKeys(r.times, bones, tolerance, hipTrack === undefined ? null : {
-    bone: hipTrack.bone,
-    dense: hipTrack.keys.map((k) => [k.v[0]!, k.v[1]!]),
-    keep: new Set<number>(),
-    parent: pm === null ? null : [pm.a, pm.b, pm.c, pm.d],
-    tolerance: hipTolerance!,
-  });
-  for (const [bone, keys] of out.rotate) rotate.get(bone)!.keys = keys;
-  if (hipTrack !== undefined && out.hip !== null) hipTrack.keys = out.hip;
+  const { bones, out } = reduceDenseTracks(r, rest, tracks, keep, tolerance, hipTolerance, own);
   if (scalex.size === 0) return out;
 
   // #116: smooth the trunk-and-head chain within the stated tolerance while keeping limb landings and jitter within 0.04.
@@ -388,8 +371,6 @@ function reduceTracks(r: ReturnType<typeof retarget>, map: JointMap, rest: Rest,
  * capped.
  */
 export function stanceLines(st: Stance, times: readonly number[], unit?: StanceUnit): string[] {
-  const span = (x: [number, number]) => (x[0] === x[1] ? `frame ${x[0]} (t=${times[x[0]]!.toFixed(3)}s)` : `frames ${x[0]}–${x[1]} (t=${times[x[0]]!.toFixed(3)}–${times[x[1]]!.toFixed(3)}s)`);
-  const tol = unit === undefined ? `the tolerance ${st.tolerance} leg lengths` : `the tolerance ${st.tolerance} leg lengths (${pxPair(st.tolerance, unit.legLength)})`;
   // #237: what the tolerance is in px and in LEG-SCALE's straight length, and that "kept" is true only where no clamp moved the ankle.
   const kept = (r: Stance['runs'][number]): string => {
     if (r.moved === undefined) return "the pose's height kept";
@@ -397,23 +378,7 @@ export function stanceLines(st: Stance, times: readonly number[], unit?: StanceU
     const head = r.moved.count === all ? `the pose's height not kept on any of its ${all} frame(s)` : `the pose's height kept on ${all - r.moved.count} of its ${all} frame(s)`;
     return `${head}; on ${r.moved.count} (frames ${r.moved.frames.map(spanOf).join(', ')}) --leg-scale's clamps moved the free ankle off it, ${shiftText(r.moved, unit, "the pose's")}`;
   };
-  const release = `planted again under ${st.release} of it, ${(st.release * st.tolerance).toFixed(4)}`;
-  const NAME: Record<Stance['runs'][number]['state'], string> = { both: 'planted-both', lifted: 'lifted', below: 'below' };
-  // An absorbed run lies inside a run of the state it took; the line names that state.
-  const around = (r: Stance['runs'][number]) => st.runs.find((x) => x.absorbed !== true && x.side === r.side && x.frames[0] <= r.frames[0] && r.frames[1] <= x.frames[1]);
-  const other = (r: Stance['runs'][number]) => NAME[around(r)?.state ?? (r.state === 'both' ? 'lifted' : 'both')];
-  const where = (r: Stance['runs'][number]) => (r.state === 'below' ? `its ankle up to ${r.maxDepth!.toFixed(4)} leg lengths below the supporting one in the picture` : `its ankle up to ${r.maxHeight.toFixed(4)} leg lengths above the supporting one in the picture`);
-  const out = st.runs.map((r) => (r.absorbed === true
-    ? `absorbed: free foot ${r.side} ${span(r.frames)} — read ${r.state === 'both' ? 'planted both' : r.state === 'below' ? 'past the tolerance below' : 'lifted'} (${where(r)}; ${tol}, ${release}) for ${r.frames[1] - r.frames[0] + 1} frame(s), under ${st.minSeconds} s between two ${other(r)} runs; it takes their state`
-    : r.state === 'both'
-    ? `planted both: free foot ${r.side} ${span(r.frames)} — its ankle up to ${r.maxHeight.toFixed(4)} leg lengths above the supporting one in the picture, within ${tol}; its leg stretched by k ${r.k!.min === r.k!.max ? r.k!.max.toFixed(4) : `${r.k!.min.toFixed(4)} … ${r.k!.max.toFixed(4)}`} (largest ${r.k!.max.toFixed(4)})`
-    : r.state === 'below'
-    ? `past the tolerance below: free foot ${r.side} ${span(r.frames)} — ${where(r)}, past ${tol} (${release}); a free foot that far below the supporting one is a support error, not a stance: never planted both, ${kept(r)}`
-    : `lifted: free foot ${r.side} ${span(r.frames)} — ${where(r)}, over ${tol} (${release}); ${kept(r)}`));
-  if (unit !== undefined) out.unshift(stanceUnitLine(st.tolerance, unit));
-  if (st.range !== undefined) out.push(legRangeLine('free', st.range, st.bounds));
-  for (const o of st.over) out.push(`past the bounds: free foot ${o.side} ${span(o.frames)} — ${o.needed === null ? 'its ankle is not below its leg\'s root, so no stretch reaches the floor' : `the floor needed k ${o.needed.toFixed(4)}, past ${boundText(o.bound ?? st.bounds)}; held at the bound`}, the foot left up to ${o.left.toFixed(2)} units from the floor`);
-  return out;
+  return formatStance(st, times, unit, kept);
 }
 
 const spanOf = (x: [number, number]) => (x[0] === x[1] ? `${x[0]}` : `${x[0]}–${x[1]}`);
