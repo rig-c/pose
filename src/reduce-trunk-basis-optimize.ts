@@ -2,9 +2,6 @@ import { type ReducedKey, r3 } from './reduce-fit.ts';
 import { type TrackBasis, checkFrames, evalTrack1D } from './reduce-trunk-basis-track.ts';
 
 function solveMinPWL(terms: ReadonlyArray<{ a: number; b: number; w: number }>, lo: number, hi: number): number {
-  // No sampled frame sees this handle. Choosing the first tied endpoint
-  // on every sweep would move it even on a completely flat track.
-  if (terms.length === 0) return 0;
   const cands = [lo, hi];
   for (let i = 0; i < terms.length; i++) {
     const t = terms[i]!;
@@ -52,6 +49,10 @@ export function optimizeBasis(
     if (!Number.isFinite(stepLimit)) throw new Error(`reduce: trunk step limit at frame ${i} is ${stepLimit} for bounds ${lb[i]} to ${ub[i]}, expected a finite step`);
   }
   const x = new Float64Array(x0);
+  // An unsampled handle on a constant track would drift on every tied sweep.
+  // Moving tracks retain the original first-candidate tie break (#251).
+  const angle = keys[0]!.v[0]!;
+  const flat = keys.every(({ v, curve }) => v[0] === angle && (curve === undefined || (curve[1] === angle && curve[3] === angle)));
   const y = new Float64Array(n);
   for (let i = 0; i < n; i++) {
     let s = f0[i]!;
@@ -93,6 +94,7 @@ export function optimizeBasis(
             terms.push({ a: ci, b: bMid, w: 1e-5 / n });
           }
         }
+        if (flat && terms.length === 0) continue;
         const dx = solveMinPWL(terms, -stepLimit, stepLimit);
         if (Math.abs(dx) > 1e-9) {
           x[p]! += dx;
