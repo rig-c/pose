@@ -1,4 +1,5 @@
 import { type Series, type Pt, SPIKE_WINDOW, ORDER } from './clean-model.ts';
+import { Refusal } from './problems.ts';
 
 /**
  * rig-c/pose#288: a pelvis track smoothed as its own track — the quadratic
@@ -9,15 +10,22 @@ import { type Series, type Pt, SPIKE_WINDOW, ORDER } from './clean-model.ts';
  * back into (-180, 180] after.
  */
 export function smoothPelvis(tilt: ReadonlyArray<number | null>, window: number, loop: boolean): Array<number | null> {
-  const first = tilt.find((v): v is number => v !== null);
-  if (first === undefined) return tilt.map(() => null);
+  let first: number | undefined;
   const wrap = (d: number) => {
     let x = d % 360;
     if (x > 180) x -= 360;
     if (x <= -180) x += 360;
     return x;
   };
-  const about: Series = tilt.map((v) => (v === null ? null : [first + wrap(v - first), 0]));
+  const about: Series = Array.from({ length: tilt.length }, (_, frame): Pt | null => {
+    const value = Object.hasOwn(tilt, frame) ? tilt[frame] : undefined;
+    if (value === null) return null;
+    if (value === undefined || !Number.isFinite(value) || value <= -180 || value > 180) {
+      throw new Refusal([{ code: 'POSE_PELVIS', text: `frame ${frame} pelvis tilt is ${value}; expected its own finite reading in (-180, 180] degrees or an explicit null` }]);
+    }
+    first ??= value;
+    return [first + wrap(value - first), 0];
+  });
   return savitzkyGolay(about, window, loop).map((q) => (q === null ? null : wrap(q[0])));
 }
 
@@ -34,14 +42,28 @@ export function windowProblem(flag: string, n: number): string | null {
   return null;
 }
 
+function halfWidth(window: number): number {
+  if (!Number.isSafeInteger(window) || window < 1 || window % 2 === 0) {
+    throw new Refusal([{ code: 'CLEAN_WINDOW', text: `filter window is ${window}; expected a positive odd number of frames` }]);
+  }
+  return Math.floor(window / 2);
+}
+
 /** The frame offsets of a centred window at frame i over n frames: wrapped with loop, cut at the ends without. */
 export function windowAt(i: number, n: number, size: number, loop: boolean): number[] {
-  const h = size >> 1;
+  const h = halfWidth(size);
+  if (n === 0) return [];
+  if (!Number.isInteger(n) || n < 0 || n >= 2 ** 32 || !Number.isInteger(i) || i < 0 || i >= n) {
+    throw new Refusal([{ code: 'CLEAN_WINDOW', text: `window centre is frame ${i} of ${n}; expected an integer index inside a frame array` }]);
+  }
+  if (loop && size >= 2 ** 32) {
+    throw new Refusal([{ code: 'CLEAN_WINDOW', text: `circular window has ${size} frames; the frame indices must fit in an array` }]);
+  }
   const out: number[] = [];
-  for (let u = -h; u <= h; u++) {
-    const j = i + u;
-    if (loop) out.push(((j % n) + n) % n);
-    else if (j >= 0 && j < n) out.push(j);
+  const from = loop ? i - h : Math.max(0, i - h);
+  const to = loop ? i + h : Math.min(n - 1, i + h);
+  for (let j = from; j <= to; j++) {
+    out.push(loop ? ((j % n) + n) % n : j);
   }
   return out;
 }
@@ -61,7 +83,7 @@ export function medianAt(xs: Series, i: number, size: number, loop: boolean): Pt
 
 /** Whether the spike step tests frame i: under loop always; without it, only where no clip end cuts the window. */
 export function testedAt(i: number, n: number, loop: boolean, size = SPIKE_WINDOW): boolean {
-  const h = size >> 1;
+  const h = Math.floor(size / 2);
   return loop ? n >= size : i - h >= 0 && i + h < n;
 }
 
@@ -89,15 +111,23 @@ export function spikesOf(xs: Series, limit: number, loop: boolean, size = SPIKE_
  * polynomial of degree ≤ 2 passes through unchanged; a window of 1 is the input.
  */
 export function savitzkyGolay(xs: Series, window: number, loop: boolean): Series {
-  if (window <= 1) return xs.map((p) => (p === null ? null : [p[0], p[1]]));
+  const half = halfWidth(window);
   const n = xs.length;
+  for (let i = 0; i < n; i++) {
+    const p = Object.hasOwn(xs, i) ? xs[i] : undefined;
+    if (p === null) continue;
+    if (!Array.isArray(p) || p.length !== 2 || !Object.hasOwn(p, 0) || !Object.hasOwn(p, 1) || !Number.isFinite(p[0]) || !Number.isFinite(p[1])) {
+      throw new Refusal([{ code: 'POSE_JOINT_AT', text: `smoothing frame ${i} has position (${p?.[0]}, ${p?.[1]}); expected its own finite picture coordinates or an explicit null` }]);
+    }
+  }
   // Cut non-circular windows to the clip before iterating. Bit shifts
   // would truncate a valid wide window to a signed 32-bit integer.
-  const half = Math.floor(window / 2);
   const h = loop ? half : Math.min(half, n - 1);
   const cache = new Map<string, number[]>();
-  return xs.map((p, i) => {
+  return Array.from({ length: n }, (_, i): Pt | null => {
+    const p = xs[i]!;
     if (p === null) return null;
+    if (window === 1) return [p[0], p[1]];
     const us: number[] = [];
     const at: Pt[] = [];
     for (let u = -h; u <= h; u++) {

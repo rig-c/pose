@@ -1,17 +1,45 @@
 import { own, type RigcKey, type RigcTrack } from './idle-targets.ts';
+import { cutAt, keyCurveProblem, numeric, r6 } from './idle-loop-segment.ts';
+import { isObject, Refusal, typeName } from './problems.ts';
+
+export { numeric, r6 } from './idle-loop-segment.ts';
 
 /** Timelines stepped by the format: a key carries no ease and no curve, and no value lies between two keys. */
 const STEPPED_BY_NATURE = new Set(['attachment', 'inherit', 'reset']);
 
-export const r6 = (v: number): number => Math.round(v * 1e6) / 1e6;
 /** Two times this close are one time (key times are written to 1e-6 s). */
 export const EPS = 1e-7;
 
-export const numeric = (v: unknown): v is number[] => Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === 'number' && Number.isFinite(x));
+function keyProblem(keys: readonly RigcKey[], interpolated: boolean, duration: number): string | undefined {
+  let width: number | undefined;
+  for (let i = 0; i < keys.length; i++) {
+    const key = Object.hasOwn(keys, i) ? keys[i] : undefined;
+    if (!isObject(key)) return `keys[${i}] is ${typeName(key)}; expected its own key object`;
+    if (!Object.hasOwn(key, 't') || !Number.isFinite(key.t) || key.t < 0 || key.t > duration) {
+      return `keys[${i}] at t=${key.t}s must have its own finite time within [0, ${duration}]`;
+    }
+    if (i > 0 && key.t <= keys[i - 1]!.t) return `keys[${i}] at t=${key.t}s must follow t=${keys[i - 1]!.t}s strictly`;
+    if (!Object.hasOwn(key, 'v')) return `keys[${i}] at t=${key.t}s must have its own value`;
+    if (!interpolated) continue;
+    if (!numeric(key.v)) return `keys[${i}] at t=${key.t}s needs a list of finite numbers; a cut needs the value between two keys`;
+    width ??= key.v.length;
+    if (key.v.length !== width) return `keys[${i}] at t=${key.t}s has ${key.v.length} channels; expected ${width} like the first key`;
+    const problem = keyCurveProblem(key, width);
+    if (problem !== undefined) return `keys[${i}] at t=${key.t}s ${problem}`;
+  }
+}
 
 /** Sample a linear/stepped/Bézier numeric track at `t`. */
 export function sampleNumericTrack(track: RigcTrack, t: number, width: number, easings: Readonly<Record<string, readonly number[]>>): number[] {
-  const keys = track.keys;
+  const refuse = (text: string): never => {
+    throw new Refusal([{ code: 'IDLE_SAMPLE', text: `${track.property} at t=${t}s: ${text}` }]);
+  };
+  if (!Number.isFinite(t)) refuse('expected a finite sample time');
+  if (!Number.isSafeInteger(width) || width < 0 || width >= 2 ** 32) refuse(`channel count ${width} must be a non-negative array length`);
+  const keys = own(track, 'keys') as RigcKey[] | undefined;
+  if (!Array.isArray(keys)) return refuse('expected its own key array');
+  const problem = keyProblem(keys, true, Infinity);
+  if (problem !== undefined) refuse(problem);
   if (keys.length === 0) return Array(width).fill(1) as number[];
   if (t <= keys[0]!.t + EPS) return [...(keys[0]!.v as number[]).slice(0, width)];
   const last = keys[keys.length - 1]!;
@@ -23,10 +51,8 @@ export function sampleNumericTrack(track: RigcTrack, t: number, width: number, e
     if (Math.abs(t - b.t) <= EPS) return [...(b.v as number[]).slice(0, width)];
     if (t > a.t && t < b.t) {
       const c = cutAt({ ...a }, b, t, easings);
-      if ('v' in c) return c.v.slice(0, width);
-      const va = a.v as number[];
-      const vb = b.v as number[];
-      return va.slice(0, width).map((v0, idx) => r6(v0 + ((t - a.t) / (b.t - a.t)) * (vb[idx]! - v0)));
+      if ('reason' in c) return refuse(c.reason);
+      return c.v.slice(0, width);
     }
   }
   return [...(last.v as number[]).slice(0, width)];
@@ -55,22 +81,25 @@ export function loopTrack(
   setup: () => unknown,
 ): { track: RigcTrack; cycles: number; seams: string | null } | { reason: string } {
   if (track.lag !== undefined || track.stagger !== undefined) return { reason: `it carries ${track.lag !== undefined ? '"lag"' : '"stagger"'}, which shifts its keys per track or per member; a loop is cut by key time, so it is not carried` };
-  const keys = track.keys;
+  const keys = own(track, 'keys') as RigcKey[] | undefined;
+  if (!Array.isArray(keys)) return { reason: 'it needs its own key array' };
   if (keys.length === 0) return { reason: 'it has no keys' };
   const nature = STEPPED_BY_NATURE.has(track.property);
-  if (!nature && !keys.every((k) => numeric(k.v))) return { reason: 'a key\'s value is not a list of numbers (a per-member map or a model), and a cut needs the value between two keys' };
   if (!Number.isFinite(D) || D <= 0) return { reason: `the idle's duration is ${D}` };
   if (!Number.isFinite(T) || T < 0) return { reason: `the new animation's duration is ${T}; a cut needs a finite, non-negative time` };
-  for (const [index, key] of keys.entries()) {
-    if (!Number.isFinite(key.t) || key.t < 0 || key.t > D) return { reason: `keys[${index}] at t=${key.t}s must lie within [0, ${D}]` };
-    if (index > 0 && key.t <= keys[index - 1]!.t) return { reason: `keys[${index}] at t=${key.t}s must follow t=${keys[index - 1]!.t}s strictly` };
-  }
+  if ((T + EPS) / D >= 2 ** 32) return { reason: `a ${D}s idle over ${T}s exceeds the number of keys an array can hold` };
+  if (T >= D && r6(D) === 0) return { reason: `the idle's ${D}s period rounds to zero at key precision` };
+  const problem = keyProblem(keys, !nature, D);
+  if (problem !== undefined) return { reason: problem };
   const first = keys[0]!.t;
   const last = keys[keys.length - 1]!.t;
   let setupKey: unknown;
   if (first > EPS) {
     setupKey = setup();
     if (setupKey === undefined) return { reason: `its first key is at t=${first}s, so a loop shows the setup value of ${track.property} before it in every cycle, and this package does not read that value for this target` };
+    if (!nature && (!numeric(setupKey) || setupKey.length !== (keys[0]!.v as number[]).length)) {
+      return { reason: `its first key at t=${first}s needs a setup value with ${(keys[0]!.v as number[]).length} finite channels for ${track.property}` };
+    }
   }
 
   const shift = (k: RigcKey, off: number): RigcKey => {
@@ -89,21 +118,32 @@ export function loopTrack(
   let cycles = 0;
   for (let k = 0; k * D <= T + EPS; k++) {
     const off = k * D;
+    const seam = r6(off);
+    if (!Number.isFinite(seam)) return { reason: `cycle ${k} at ${off}s needs a finite start after rounding, found ${seam}` };
     if (k > 0) {
       const prev = out[out.length - 1]!;
       const opens: unknown = first > EPS ? setupKey : keys[0]!.v;
-      if (prev.t >= r6(off) - EPS) {
+      if (prev.t >= seam - EPS) {
         // The key that ends the last cycle sits on the seam: the loop shows the next cycle's start there.
         out.pop();
-        if (!same(prev.v, opens)) jumps.push(r6(off));
+        if (!same(prev.v, opens)) jumps.push(seam);
       } else hold(prev);
       if (first > EPS) {
-        const s: RigcKey = { t: r6(off), v: setupKey };
+        const s: RigcKey = { t: seam, v: setupKey };
         if (!nature) s.ease = 'stepped';
         out.push(s);
       }
     }
-    for (const key of keys) out.push(shift(key, off));
+    for (const [i, key] of keys.entries()) {
+      const shifted = shift(key, off);
+      if (!Number.isFinite(shifted.t) || (out.length > 0 && shifted.t <= out[out.length - 1]!.t)) {
+        return { reason: `cycle ${k} keys[${i}] at t=${shifted.t}s must have a finite, strictly increasing time after rounding` };
+      }
+      if (Array.isArray(shifted.curve) && !shifted.curve.every(Number.isFinite)) {
+        return { reason: `cycle ${k} keys[${i}] at t=${shifted.t}s needs finite curve handles after rounding` };
+      }
+      out.push(shifted);
+    }
     cycles++;
     if (out[out.length - 1]!.t > T + EPS) break;
   }
@@ -124,56 +164,4 @@ export function loopTrack(
   delete tail.curve;
   const seams = jumps.length === 0 ? null : `the idle's last key (t=${last}s, ${JSON.stringify(keys[keys.length - 1]!.v)}) is not what it shows at its start (${JSON.stringify(first > EPS ? setupKey : keys[0]!.v)}); the loop keys the start at each seam, so it jumps at t=${jumps.map((t) => t.toFixed(3)).join(', ')}s`;
   return { track: { ...track, keys: kept }, cycles, seams };
-}
-
-/**
- * The value at `T` inside the segment from `a` to `b`, and `a`'s segment cut
- * there: stepped holds `a`; linear interpolates; a Bézier (a raw `curve`, or a
- * named easing turned into one as rigc turns it, AUTHORING §4.1) is split at
- * `T` by de Casteljau, so the part kept is the same curve.
- */
-function cutAt(a: RigcKey, b: RigcKey, T: number, easings: Readonly<Record<string, readonly number[]>>): { v: number[] } | { reason: string } {
-  const va = a.v as number[];
-  const vb = b.v as number[];
-  if (a.ease === 'stepped') return { v: [...va] };
-  let curve: number[] | null = null;
-  if (Array.isArray(a.curve)) curve = a.curve;
-  else if (typeof a.ease === 'string') {
-    const h = own(easings, a.ease);
-    if (h === undefined || h.length !== 4) return { reason: `its easing "${a.ease}" is not in the motion spec's easings` };
-    curve = va.flatMap((v0, c) => [a.t + (b.t - a.t) * h[0]!, v0 + (vb[c]! - v0) * h[1]!, a.t + (b.t - a.t) * h[2]!, v0 + (vb[c]! - v0) * h[3]!]);
-  }
-  if (curve === null) return { v: va.map((v0, c) => r6(v0 + ((T - a.t) / (b.t - a.t)) * (vb[c]! - v0))) };
-  const kept: number[] = [];
-  const v: number[] = [];
-  va.forEach((v0, c) => {
-    const [x1, y1, x2, y2] = curve.slice(c * 4, c * 4 + 4) as [number, number, number, number];
-    const bez = (p0: number, p1: number, p2: number, p3: number, s: number) => {
-      const u = 1 - s;
-      return u * u * u * p0 + 3 * u * u * s * p1 + 3 * u * s * s * p2 + s * s * s * p3;
-    };
-    let lo = 0;
-    let hi = 1;
-    for (let i = 0; i < 60; i++) {
-      const mid = (lo + hi) / 2;
-      if (bez(a.t, x1, x2, b.t, mid) < T) lo = mid;
-      else hi = mid;
-    }
-    const s = (lo + hi) / 2;
-    const lerp = (p: number, q: number) => p + (q - p) * s;
-    const split = (p0: number, p1: number, p2: number, p3: number): [number, number, number] => {
-      const p01 = lerp(p0, p1);
-      const p12 = lerp(p1, p2);
-      const p23 = lerp(p2, p3);
-      const p012 = lerp(p01, p12);
-      return [p01, p012, lerp(p012, lerp(p12, p23))];
-    };
-    const xs = split(a.t, x1, x2, b.t);
-    const ys = split(v0, y1, y2, vb[c]!);
-    kept.push(r6(xs[0]), r6(ys[0]), r6(xs[1]), r6(ys[1]));
-    v.push(r6(ys[2]));
-  });
-  delete a.ease;
-  a.curve = kept;
-  return { v };
 }

@@ -1,6 +1,7 @@
 import type { Switch, ArtRange, Uncovered } from './switch-types.ts';
 import type { JointMap, RigSlots, Rest } from './map.ts';
 import { descends } from './map.ts';
+import { heldBySet } from './switch-selection.ts';
 import { wrap } from './switch-angles.ts';
 import { r3, r6 } from './switch-timing.ts';
 import { median, runsOf } from './switch-report.ts';
@@ -9,10 +10,10 @@ import type { MeshFolds } from './rigc.ts';
 /** Per chain, the frames on which a switch of a set depicting it shows: its art was painted for that pose. */
 export function coveredChains(switches: readonly Switch[], n: number, chainHolds?: ReadonlyArray<{ set: string; chain: string; frames: [number, number] }>): Map<string, boolean[]> {
   const out = new Map<string, boolean[]>();
-  const held = new Set((chainHolds ?? []).map((h) => `${h.set}:${h.chain}`));
+  const held = heldBySet(chainHolds);
   for (const sw of switches) {
     for (const c of sw.chains) {
-      if (held.has(`${sw.set}:${c}`)) continue;
+      if (held.get(sw.set)?.has(c)) continue;
       if (!out.has(c)) out.set(c, Array.from({ length: n }, () => false));
       const row = out.get(c)!;
       for (let i = sw.frames[0]; i <= sw.frames[1]; i++) row[i] = true;

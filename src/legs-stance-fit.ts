@@ -1,4 +1,5 @@
 import { STANCE_BOUNDS, type Side, type Stance, type StanceLower, type StanceOver, type StancePosed, type StanceRun, type StanceState } from './legs-model.ts';
+import { Refusal } from './problems.ts';
 import { lowerOf, rangeUsed } from './legs-blend.ts';
 
 export type StanceReading = { state: StanceState; side: Side; height: number };
@@ -23,12 +24,22 @@ export function fitStance(read: readonly (StanceReading | null)[], posed: (i: nu
     const p = posed(i, f);
     const floor = p.ankle[s][1];
     const root = p.root[f][1];
-    const a = p.ankle[f][1];
-    const ok = root - a > 1e-9 && root - floor > 1e-9;
-    const needed = ok ? (root - floor) / (root - a) : null;
+    const ankle = p.ankle[f][1];
+    const source = root - ankle;
+    const target = root - floor;
+    if (!Number.isFinite(source) || !Number.isFinite(target)) {
+      throw new Refusal([{ code: 'LEGS_STRETCH', text: `free side "${f}" on frame ${i} has posed ankle drop ${source} and floor drop ${target} (root ${root}, ankle ${ankle}, floor ${floor}); stance needs finite drops` }]);
+    }
+    const needed = source > 1e-9 && target > 1e-9 ? target / source : null;
+    if (needed !== null && !Number.isFinite(needed)) {
+      throw new Refusal([{ code: 'LEGS_STRETCH', text: `free side "${f}" on frame ${i} needs stretch ${needed} from ankle drop ${source} to floor drop ${target}; stance needs a finite factor` }]);
+    }
     const k = needed === null ? 1 : Math.min(Math.max(needed, lo), STANCE_BOUNDS[1]);
     const over = needed === null || needed < lo || needed > STANCE_BOUNDS[1];
-    const left = Math.abs(root - k * (root - a) - floor);
+    const left = Math.abs(root - k * source - floor);
+    if (!Number.isFinite(left)) {
+      throw new Refusal([{ code: 'LEGS_STRETCH', text: `free side "${f}" on frame ${i} has ${left} world units left to the floor; stance needs a finite remainder` }]);
+    }
     rows[i] = { state: 'both', side: f, height, k, needed, over, left, lo };
     if (k !== 1) stretch[i] = { side: f, k };
   }

@@ -1,8 +1,43 @@
-import type { ClothWindow } from './compare.ts';
-import { readCloth, median, CLOTH, clothFigures, BARS } from './compare.ts';
-import { parseJson, Refusal, isObject, Problems } from './problems.ts';
+import { BARS, CLOTH, type ClothWindow } from './compare-model.ts';
+import { clothFigures } from './compare-cloth-figures.ts';
+import { readCloth } from './compare-readers.ts';
+import { sortedMedian } from './measurement-math.ts';
+import { parseJson, Refusal, isObject, Problems, typeName } from './problems.ts';
 import { checkClothFigures } from './cloth-track.ts';
 import type { ClothFitWindowReport } from './cloth-types.ts';
+
+function referenceRate(dts: readonly number[], fallback: number, where: string): number {
+  if (dts.length === 0) return fallback;
+  const interval = sortedMedian([...dts].sort((a, b) => a - b));
+  const fps = 1 / interval;
+  if (!Number.isFinite(fps) || fps <= 0) {
+    throw new Refusal([{ code: 'CLOTH_FIT_WINDOWS', text: `${where}: median frame interval ${interval}s gives ${fps} fps; reference windows require a positive finite rate` }]);
+  }
+  return fps;
+}
+
+function recordedWindows(raw: unknown, where: string): ClothWindow[] {
+  if (raw === undefined) return [];
+  if (!isObject(raw)) {
+    throw new Refusal([{ code: 'CLOTH_FIT_WINDOWS', text: `${where}: "skirtSwing" is ${typeName(raw)}; expected an object of named time intervals` }]);
+  }
+  const p = new Problems();
+  const windows: ClothWindow[] = [];
+  for (const [name, entry] of Object.entries(raw)) {
+    const label = `${where}: "skirtSwing" window ${JSON.stringify(name)}`;
+    const range = isObject(entry) && Object.hasOwn(entry, 't') ? entry.t : undefined;
+    if (!Array.isArray(range) || range.length !== 2) {
+      p.add('CLOTH_FIT_WINDOWS', `${label} has "t" ${typeName(range)}; expected two endpoints in seconds`);
+      continue;
+    }
+    const [from, to] = range;
+    if (typeof from !== 'number' || typeof to !== 'number' || !Number.isFinite(from) || !Number.isFinite(to) || from < 0 || to <= from) {
+      p.add('CLOTH_FIT_WINDOWS', `${label} has endpoints ${typeName(from)} and ${typeName(to)}; expected finite times with 0 ≤ start < end`);
+    } else windows.push({ name, from, to });
+  }
+  p.throwIfAny();
+  return windows;
+}
 
 /** Read a reference `rig-c-cloth-track/0` along with its `fps` and any `skirtSwing` window ranges. */
 export function readClothForFit(
@@ -16,33 +51,27 @@ export function readClothForFit(
   if (badDt >= 0) {
     throw new Refusal([{ code: 'CLOTH_FIT_WINDOWS', text: `${where}: frames ${badDt} and ${badDt + 1} have times ${base.times[badDt]}s and ${base.times[badDt + 1]}s; required a positive finite interval` }]);
   }
-  const fpsRaw = typeof raw.fps === 'number' && Number.isFinite(raw.fps) && raw.fps > 0 ? raw.fps : dts.length === 0 ? 24 : Number((1 / median(dts)).toFixed(3));
-  const windows: ClothWindow[] = [];
-  if (isObject(raw.skirtSwing)) {
-    for (const [name, entry] of Object.entries(raw.skirtSwing)) {
-      if (
-        isObject(entry) &&
-        Array.isArray(entry.t) &&
-        entry.t.length === 2 &&
-        typeof entry.t[0] === 'number' &&
-        typeof entry.t[1] === 'number' &&
-        Number.isFinite(entry.t[0]) &&
-        Number.isFinite(entry.t[1]) &&
-        entry.t[0] >= 0 &&
-        entry.t[1] > entry.t[0]
-      ) {
-        windows.push({ name, from: entry.t[0], to: entry.t[1] });
-      }
-    }
+  const fpsRef = referenceRate(dts, 24, where);
+  const declaredFps = Object.hasOwn(raw, 'fps') ? raw.fps : undefined;
+  const fpsRaw = typeof declaredFps === 'number' && Number.isFinite(declaredFps) && declaredFps > 0
+    ? declaredFps
+    : Number(fpsRef.toFixed(3));
+  if (fpsRaw <= 0) {
+    throw new Refusal([{ code: 'CLOTH_FIT_WINDOWS', text: `${where}: measured rate ${fpsRef} fps gives ${fpsRaw} fps at sampling precision; fitting requires a positive finite sampling rate` }]);
   }
-  return { ...base, fps: fpsRaw, dts, windows };
+  const recorded = Object.hasOwn(raw, 'skirtSwing') ? raw.skirtSwing : undefined;
+  return {
+    ...base, fps: fpsRaw, dts,
+    // A caller with explicit windows never selects the track's recorded ranges.
+    get windows() { return recordedWindows(recorded, where); },
+  };
 }
 
 export function referenceWindows(ref: ReturnType<typeof readClothForFit>, windows: readonly ClothWindow[], refWhere: string, animation: string, duration: number, nRig: number) {
   const p = new Problems();
   const fps = ref.fps;
   const nRef = ref.times.length;
-  const fpsRef = ref.dts.length === 0 ? ref.fps : 1 / median(ref.dts);
+  const fpsRef = referenceRate(ref.dts, fps, refWhere);
   const frameOfRef = (t: number) => Math.min(nRef, Math.max(0, Math.round((t - (ref.times[0] ?? 0)) * fpsRef)));
   const frameOfRig = (t: number) => Math.min(nRig, Math.max(0, Math.round(t * fps)));
 
@@ -59,7 +88,16 @@ export function referenceWindows(ref: ReturnType<typeof readClothForFit>, window
     overshoot: number;
   }> = [];
 
-  for (const w of windows) {
+  for (let i = 0; i < windows.length; i++) {
+    const w = Object.hasOwn(windows, i) ? windows[i] : undefined;
+    if (w == null || !Object.hasOwn(w, 'name') || typeof w.name !== 'string') {
+      p.add('CLOTH_FIT_WINDOWS', `${refWhere}: window at index ${i} is missing or unnamed; expected its own name and time interval`);
+      continue;
+    }
+    if (!Object.hasOwn(w, 'from') || !Object.hasOwn(w, 'to') || !Number.isFinite(w.from) || !Number.isFinite(w.to) || w.from < 0 || w.to <= w.from) {
+      p.add('CLOTH_FIT_WINDOWS', `${refWhere}: window "${w.name}" has interval ${w.from}–${w.to}s; expected its own finite endpoints with 0 ≤ start < end`);
+      continue;
+    }
     const f0Ref = frameOfRef(w.from);
     const f1Ref = frameOfRef(w.to);
     const f0Rig = frameOfRig(w.from);

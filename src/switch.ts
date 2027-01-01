@@ -85,7 +85,7 @@
  */
 import type { AlternateSet, JointMap, RigSlots } from './map.ts';
 import { PHASE_SIDE } from './map.ts';
-import { Refusal } from './problems.ts';
+import { turnAdjustment } from './switch-turn.ts';
 import { checkOffsets, frameRuns, switchReadings, switchSpan } from './switch-readings.ts';
 import { dropShortFront } from './switch-front.ts';
 import { appendHolds, behindHolds } from './switch-holds.ts';
@@ -97,12 +97,11 @@ import { slotLayout } from './switch-layering.ts';
 import { filterSwitchSpans } from './switch-spans.ts';
 import { switchRows, switchTracks } from './switch-tracks.ts';
 import { wrap } from './switch-angles.ts';
-import { boundMasks, median } from './switch-report.ts';
-import { touches, competing } from './switch-groups.ts';
+import { median } from './switch-report.ts';
+import { competing } from './switch-groups.ts';
 import { bridgeFrame, bridgePicks, fillBridgeGaps, ownValue } from './switch-bridge.ts';
 import { moveBoundaries } from './switch-timing.ts';
-import type { Side } from './legs.ts';
-import { RANGE_SLACK } from './switch-coverage.ts';
+import { heldBySet, selectionInputs, selectionSegments } from './switch-selection.ts';
 
 export { isRaised, raisedLine, RAISED_WITHIN, RAISED_WRIST_EYES, reachLimit, reachLine, twoBone } from './switch-ik.ts';
 export type { ByHip, Placement, Raised, ReachShort } from './switch-ik.ts';
@@ -120,7 +119,7 @@ export { phaseGroupProblems } from './switch-groups.ts';
 export { speeds, MOVE_BOUND, keyAtFrame } from './switch-timing.ts';
 export { coveredChains, RANGE_SLACK, overflow, measureArt, uncoveredFolds, chainsMoving } from './switch-coverage.ts';
 
-export const SWITCH_LEAVE_HYSTERESIS = 15;
+export { SWITCH_LEAVE_HYSTERESIS } from './switch-selection.ts';
 
 /**
  * rig-c/pose#355: whether an angle set's art may show on frame i: every bone it draws within the tolerance of its drawn
@@ -133,7 +132,8 @@ export function artShows(a: AlternateSet, targets: ReadonlyMap<string, readonly 
     if (map !== undefined && !unaided(a, b, map, raisedByHead)) continue;
     const frac = shortInfo?.fractions.get(b);
     if (frac !== undefined && frac[i]! < shortInfo!.cutoff) continue;
-    const target = targets.get(b)?.[i];
+    const row = targets.get(b);
+    const target = row && Object.hasOwn(row, i) ? row[i] : undefined;
     if (target === undefined || !Number.isFinite(target) || !Number.isFinite(drawn)) return false;
     let t = wrap(target - drawn);
     const lim = ownValue(a.turn, b);
@@ -171,7 +171,7 @@ function groupLayering(group: readonly AlternateSet[], map: JointMap, slots: Rig
 export function selectSwitches(map: JointMap, targets: ReadonlyMap<string, readonly number[]>, times: readonly number[], duration: number, slots: RigSlots, opts: SwitchOptions): Switches {
   const n = times.length;
   const { byChain, distances } = switchReadings(map, targets, times, duration, opts.shortInfo);
-  const hyst = opts.switchHysteresis ?? SWITCH_LEAVE_HYSTERESIS;
+  const { hyst, supportAt, bound, boundSets, touching } = selectionInputs(map.alternates, n, opts);
   const switches: Switch[] = [];
   // rig-c/pose#279: per angle set, the frames it was nearest on and the frames the minimum span dropped it from.
   const nearestOn = new Map<string, boolean[]>();
@@ -187,12 +187,6 @@ export function selectSwitches(map: JointMap, targets: ReadonlyMap<string, reado
   // rig-c/pose#360: per bound set, its bound frames. The selection groups are formed without the bound sets, so a bind
   // never joins two groups; each bound set then cuts its frames out of every group it shares a slot or offset bone with
   // (`overlay`), and shows on them as a span of its own (below).
-  const bound = boundMasks(map.alternates, n);
-  const boundSets = map.alternates.filter((a) => a.bind !== undefined);
-  const touching = (group: readonly AlternateSet[]): AlternateSet[] => {
-    const ts = new Set(group.flatMap(touches));
-    return boundSets.filter((b) => touches(b).some((t) => ts.has(t)));
-  };
   const overlay = (group: readonly AlternateSet[], pick: Array<AlternateSet | null>): void => {
     for (const a of touching(group)) {
       const m = bound.get(a.name)!;
@@ -200,18 +194,9 @@ export function selectSwitches(map: JointMap, targets: ReadonlyMap<string, reado
     }
   };
   const runsOfFlags = (flag: readonly boolean[]) => frameRuns(flag, times, duration);
-  // rig-c/pose#286: the supporting side on each frame, from the report's support spans (null: no foot, or no set declares a phase).
-  const supportAt: Array<Side | null> = Array.from({ length: n }, () => null);
-  for (const sp of opts.phaseSupports ?? []) for (let i = sp.frames[0]; i <= Math.min(sp.frames[1], n - 1); i++) supportAt[i] = sp.side;
   /** One group's pick, as segments between boundaries, then each boundary moved (#31), pushed as switches. */
   const spans = (pick: ReadonlyArray<AlternateSet | null>, moveOpts: SwitchOptions, own = false): void => {
-    const vals: Array<AlternateSet | null> = [pick[0] ?? null];
-    const pos: number[] = [];
-    for (let i = 1; i < n; i++) {
-      if (pick[i] === pick[i - 1]) continue;
-      pos.push(i);
-      vals.push(pick[i] ?? null);
-    }
+    const { vals, pos } = selectionSegments(pick);
     const moves = moveBoundaries(vals, pos, map, targets, distances, times, duration, moveOpts, art);
     for (let s = 0; s < vals.length; s++) {
       const a = vals[s];
@@ -516,21 +501,7 @@ export function clampArt(switches: readonly Switch[], map: JointMap, targets: Ma
   const boneChain = new Map<string, string>();
   for (const c of map.chains) for (const b of c.bones) boneChain.set(b, c.name);
   const clampSpan = (set: AlternateSet, bone: string, [a, b]: [number, number]) => {
-    const limits = set.turn[bone];
-    if (limits === undefined) return;
-    const drawn = ownValue(set.drawn, bone);
-    if (drawn === undefined || !Number.isFinite(drawn)) {
-      throw new Refusal([{ code: 'MAP_ALT_TURN', text: `set "${set.name}" bone "${bone}" has drawn angle ${drawn}; a turn needs its own finite drawn angle` }]);
-    }
-    const target = targets.get(bone)!;
-    const n = target.length;
-    const delta = (i: number): number => {
-      const t = wrap(target[i]! - drawn);
-      if (!Number.isFinite(t)) throw new Refusal([{ code: 'MAP_ALT_TURN', text: `set "${set.name}" bone "${bone}" on frame ${i} has target ${target[i]}° and drawing ${drawn}°; the turn must be finite` }]);
-      const c = Math.min(Math.max(t, limits[0]), limits[1]);
-      return Math.abs(c - t) > RANGE_SLACK ? c - t : 0;
-    };
-    const tightHold = limits[1] - limits[0] <= 10;
+    const { delta, apply, n, tightHold } = turnAdjustment(set, bone, targets);
     const prevNearSw = switches.some((s) => s.frames[1] < a && a - s.frames[1] <= 11);
     const nextNearSw = switches.some((s) => s.frames[0] > b && s.frames[0] - b <= 11);
     const da = delta(a);
@@ -547,15 +518,15 @@ export function clampArt(switches: readonly Switch[], map: JointMap, targets: Ma
       const wIn = i - a < easeIn ? (i - a + 1) / (easeIn + 1) : 1;
       const wOut = b - i < easeOut ? (b - i + 1) / (easeOut + 1) : 1;
       const w = Math.min(wIn, wOut);
-      target[i] = wrap(target[i]! + w * d);
+      apply(i, w * d);
     }
   };
-  const heldChains = new Set((chainHolds ?? []).map((h) => `${h.set}:${h.chain}`));
+  const heldChains = heldBySet(chainHolds);
   for (const sw of switches) {
     const set = map.alternates.find((a) => a.name === sw.set)!;
     for (const bone of Object.keys(set.turn)) {
       const cn = boneChain.get(bone);
-      if (cn !== undefined && heldChains.has(`${sw.set}:${cn}`)) continue;
+      if (cn !== undefined && heldChains.get(sw.set)?.has(cn)) continue;
       clampSpan(set, bone, sw.frames);
     }
   }

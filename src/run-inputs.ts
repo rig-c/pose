@@ -1,6 +1,5 @@
-import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { readContactKeys } from './contacts.ts';
 import { depthRecleanText, forwardShinFrames } from './depth.ts';
 import { readDepthScale } from './depthscale.ts';
@@ -12,12 +11,14 @@ import { planOutDirs } from './outdir.ts';
 import { convertCoco17, personTrack, readPoseSequence } from './pose.ts';
 import { parseJson, Problems, Refusal } from './problems.ts';
 import { PROVENANCE_FILE } from './provenance.ts';
-import type { ReportInput } from './report.ts';
 import { baseMotionOf, resolveRig } from './rigc.ts';
 import { partsPath, readSeamPairs } from './seams.ts';
 import { readShoulderConfig, readShoulderSignal } from './shoulderlift.ts';
 import { reduceTolerances } from './run-tolerances.ts';
+import { readReportInput, type ReportInputSnapshot } from './run-inputs-snapshot.ts';
 import type { RetargetArgs } from './run-types.ts';
+
+export { assertReportInputs, readReportInput, type ReportInputSnapshot } from './run-inputs-snapshot.ts';
 
 export type RunInputs = ReturnType<typeof readRunInputs>;
 
@@ -25,7 +26,14 @@ export type RunInputs = ReturnType<typeof readRunInputs>;
 export function readRunInputs(a: RetargetArgs) {
   const args = new Problems();
   for (const [flag, path] of [['--map', a.map], ['--pose', a.pose], ['--merge', a.merge], ['--contact-keys', a.contactKeysFile], ['--cloth-track', a.clothTrackFile]] as const) {
-    if (path !== undefined && !existsSync(path)) args.add('ARG_PATH', `${flag} ${path} does not exist`);
+    if (path === undefined) continue;
+    try {
+      const input = statSync(path, { throwIfNoEntry: false });
+      if (input === undefined) args.add('ARG_PATH', `${flag} ${path} does not exist`);
+      else if (!input.isFile()) args.add('ARG_PATH', `${flag} ${path} must be a regular file`);
+    } catch (error) {
+      args.add('ARG_PATH', `${flag} ${path} cannot be inspected: ${(error as Error).message}`);
+    }
   }
   // rig-c/pose#239: the report is written unless asked elsewhere — beside the motion, as <out>.report.json.
   const report = a.report ?? defaultReportPath(a.out);
@@ -132,17 +140,6 @@ export function notCleaned(pose: string, coco: boolean): string {
   const out = pose.endsWith('.json') ? `${pose.slice(0, -'.json'.length)}.clean.json` : `${pose}.clean.json`;
   const what = coco ? `${pose} is COCO-17 (--coco), which carries no "cleaned" record` : `${pose} has no "cleaned" record`;
   return `${what}; retarget reads a sequence rig-pose clean wrote (spikes, occlusion, smoothing; there is no flag to skip it). Run \`rig-pose clean ${coco ? '--coco ' : ''}--pose ${pose} --out ${out}\` (add --loop for one cycle of a gait) and retarget --pose ${out}`;
-}
-
-/** File-bound identities are assembled only in this existing IO boundary. */
-export interface ReportInputSnapshot {file:string;bytes:Buffer;identity:ReportInput;size:number;mtimeMs:number}
-export function readReportInput(file:string):ReportInputSnapshot {
-  const path=realpathSync(resolve(file)),before=statSync(path),bytes=readFileSync(path),after=statSync(path);
-  if(!before.isFile()||before.size!==after.size||before.mtimeMs!==after.mtimeMs)throw new Refusal([{code:'REPORT_INPUTS',text:`${file}: input changed while reading; expected one stable regular file`}]);
-  return {file:resolve(file),bytes,identity:{path:relative(process.cwd(),path).split('\\').join('/'),sha256:createHash('sha256').update(bytes).digest('hex')},size:after.size,mtimeMs:after.mtimeMs};
-}
-export function assertReportInputs(inputs:readonly ReportInputSnapshot[]):void {
-  for(const expected of inputs){const current=readReportInput(expected.file);if(current.identity.path!==expected.identity.path||current.identity.sha256!==expected.identity.sha256)throw new Refusal([{code:'REPORT_INPUTS_CHANGED',text:`${expected.identity.path}: consumed input changed before output writes; expected SHA-256 ${expected.identity.sha256}, found ${current.identity.sha256}`}]);}
 }
 
 /** rig-c/pose#239: the report's path when --report is not given — `<out>.report.json`, beside the motion (a trailing `.json` of --out is replaced). */
