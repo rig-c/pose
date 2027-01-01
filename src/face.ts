@@ -61,6 +61,16 @@ export const EAR_CHORD_K_RATIO = 1.8;
  */
 export const EAR_CHORD_K_MIN = 0.15;
 
+function projectionMedian(values: readonly number[]): number {
+  const middle = median(values);
+  // The two middle projections can have a finite average even when their sum overflows.
+  return Math.abs(middle) === Infinity ? 2 * median(values.map((v) => v / 2)) : middle;
+}
+
+function checkProjection(frame: number, cue: string, value: number): void {
+  if (!Number.isFinite(value)) throw axisRefusal(`frame ${frame} ${cue} is ${value}, expected a finite projection`);
+}
+
 /**
  * Read per-frame yaw and pitch (degrees) from `nose`, `r_eye`, `l_eye`, and
  * (when both are present) `r_ear` and `l_ear`.
@@ -79,9 +89,9 @@ export function readFaceAngles(
   const n = nose.length;
   const { ears, des, xne, xna, xea, yne, yna } = projectFaceInputs(nose, rEye, lEye, rEar, lEar);
 
-  const de0 = n > 0 ? median(des) : 0;
-  const yne0 = median(yne);
-  const yna0 = ears ? median(yna) : 0;
+  const de0 = n > 0 ? projectionMedian(des) : 0;
+  const yne0 = projectionMedian(yne);
+  const yna0 = ears ? projectionMedian(yna) : 0;
   const yaw: number[] = [];
   const pitch: number[] = [];
   for (let i = 0; i < n; i++) {
@@ -104,6 +114,15 @@ export function readFaceAngles(
     if (!Number.isFinite(yaw[i]) || !Number.isFinite(pitch[i])) {
       throw axisRefusal(`frame ${i} has yaw ${yaw[i]} and pitch ${pitch[i]}, expected finite degrees`);
     }
+    // atan can turn an overflowed projection into an apparently valid angle.
+    checkProjection(i, 'eye span', des[i]!);
+    checkProjection(i, 'nose horizontal projection', xne[i]!);
+    checkProjection(i, 'nose vertical projection', yne[i]!);
+    if (ears) {
+      checkProjection(i, 'nose horizontal projection against the ears', xna[i]!);
+      checkProjection(i, 'ear chord projection', xea[i]!);
+      checkProjection(i, 'nose vertical projection against the ears', yna[i]!);
+    }
   }
   return { ears, yaw, pitch };
 }
@@ -114,7 +133,9 @@ function mapKneeSide(u: number, limit: number, peak: number): number {
   const k = FACE_KNEE * limit;
   if (u <= k) return u;
   if (u >= peak) return limit;
-  return k + ((limit - k) * (u - k)) / (peak - k);
+  const product = (limit - k) * (u - k);
+  const offset = Number.isFinite(product) ? product / (peak - k) : (limit - k) * ((u - k) / (peak - k));
+  return k + offset;
 }
 
 /**
@@ -126,6 +147,14 @@ function mapKneeSide(u: number, limit: number, peak: number): number {
  */
 export function mapFaceAxis(raw: readonly number[], axis: FaceAxis): FaceAxisReading {
   const { limits, rawMin, rawMax } = axisExtrema(raw, axis);
+  const window = axis.sliderWindow;
+  if (window !== undefined && (
+    !Object.hasOwn(axis, 'sliderWindow') || !Array.isArray(window) || window.length !== 2 ||
+    !Object.hasOwn(window, 0) || !Object.hasOwn(window, 1) ||
+    !Number.isFinite(window[0]) || !Number.isFinite(window[1]) || window[0] < 0 || window[1] < window[0]
+  )) {
+    throw axisRefusal(`slider "${axis.sliderTrack ?? axis.bone}" window is [${window}], expected own finite seconds with 0 ≤ start ≤ end`);
+  }
   const limNeg = -limits[0];
   const limPos = limits[1];
   const peakNeg = -rawMin;
@@ -148,18 +177,26 @@ export function readFace(
 ): FaceReading {
   const { ears, yaw, pitch } = readFaceAngles(nose, rEye, lEye, rEar, lEar);
   if (yaw.length === 0) throw axisRefusal('face has no frames, expected at least one angle reading');
+  if (nodResidual != null && pitchGain !== 0) {
+    if (nodResidual.length !== pitch.length) {
+      throw axisRefusal(`nod residual has ${nodResidual.length} readings for ${pitch.length} frames, expected one reading per frame`);
+    }
+    if (!Number.isFinite(pitchGain)) throw axisRefusal(`nod gain is ${pitchGain}, expected a finite number`);
+  }
   const coupledPitch = couplePitch(pitch, nodResidual, pitchGain);
-  const basePitch = face.pitch === undefined ? undefined : mapFaceAxis(pitch, face.pitch);
+  const pitchAxis = Object.hasOwn(face, 'pitch') ? face.pitch : undefined;
+  const yawAxis = Object.hasOwn(face, 'yaw') ? face.yaw : undefined;
+  const basePitch = pitchAxis === undefined ? undefined : mapFaceAxis(pitch, pitchAxis);
   const mappedPitch =
-    face.pitch === undefined
+    pitchAxis === undefined
       ? undefined
       : coupledPitch === pitch
         ? basePitch!
-        : keepBasePitch(mapFaceAxis(coupledPitch, face.pitch), basePitch!, nodResidual!);
+        : keepBasePitch(mapFaceAxis(coupledPitch, pitchAxis), basePitch!, nodResidual!);
   return {
     ears,
     read: faceReadings(yaw, coupledPitch),
-    ...(face.yaw === undefined ? {} : { yaw: mapFaceAxis(yaw, face.yaw) }),
+    ...(yawAxis === undefined ? {} : { yaw: mapFaceAxis(yaw, yawAxis) }),
     ...(mappedPitch === undefined ? {} : { pitch: mappedPitch }),
   };
 }
@@ -184,7 +221,7 @@ export function selectYawSets(
 
   return declared.map((decl) => {
     const above = decl.above;
-    const leave = roundReading(above - SET_HYSTERESIS_DEG);
+    const leave = above - SET_HYSTERESIS_DEG;
     const active = new Array<boolean>(n).fill(false);
     let inSet = false;
     let i = 0;
@@ -218,7 +255,7 @@ export function selectYawSets(
       }
     }
     const { spans, swaps } = yawSetSpans(active, spanSec, switchMin);
-    return { set: decl.set, above, leave, spans, swaps, hidesKeyed: [] };
+    return { set: decl.set, above, leave: roundReading(leave), spans, swaps, hidesKeyed: [] };
   });
 }
 
@@ -285,11 +322,12 @@ export function readBody(
 ): BodyReading {
   const { standing, yaw } = readBodyYaw(rShoulder, lShoulder, rHip, lHip, neck, scale, faceYaw);
   const { framesOver45, over45 } = bodyTurnSpans(yaw);
+  const yawAxis = body !== undefined && Object.hasOwn(body, 'yaw') ? body.yaw : undefined;
   return {
     standing,
     read: bodyReadings(yaw),
     over45,
     framesOver45,
-    ...(body?.yaw === undefined ? {} : { yaw: mapFaceAxis(yaw, body.yaw) }),
+    ...(yawAxis === undefined ? {} : { yaw: mapFaceAxis(yaw, yawAxis) }),
   };
 }

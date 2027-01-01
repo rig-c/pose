@@ -4,7 +4,7 @@
  * measure where the rig landed, read the folds (and which no switch covers),
  * and write — only when every check passed.
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { shadeLimit } from './depthshade.ts';
@@ -71,6 +71,10 @@ export function runRetarget(a: RetargetArgs, log: (line: string) => void): RunRe
     map, shadeSelection, seq, frames, shoulder, depthScale, contactKeysSnapshot,
   } = inputs;
   let { reduceOf } = inputs;
+  const recheckInputs = () => {
+    assertReportInputs([rigSnapshot,mapSnapshot,poseSnapshot]);
+    if (shoulder !== null) assertReportInputs(shoulder.snapshots);
+  };
 
   const scratch = mkdtempSync(join(tmpdir(), 'rig-pose-'));
   try {
@@ -81,6 +85,15 @@ export function runRetarget(a: RetargetArgs, log: (line: string) => void): RunRe
     }
     const solved = solvePose(inputs, g0.build);
     const { rigc, rest, depthFeet, r } = solved;
+    if (a.camera !== undefined) {
+      for (const [i, figure] of r.figureScale.frames.entries()) {
+        const cameraScale = seq.camera?.[i]?.s ?? 1;
+        const videoScale = figure.s * cameraScale;
+        if (!Number.isFinite(videoScale)) {
+          throw new Refusal([{ code: 'POSE_CAMERA', text: `--camera ${a.camera} frame ${i}: videoS is ${videoScale} (figure scale ${figure.s} × camera scale ${cameraScale}); expected a finite product` }]);
+        }
+      }
+    }
     describeRun(inputs, solved, tell, say);
     // #250: the gate was green without it, so nothing else would say the rig's own animations are not in --out.
     const unread = unreadMotionLine(a.rig, input.motion);
@@ -159,8 +172,7 @@ export function runRetarget(a: RetargetArgs, log: (line: string) => void): RunRe
     // #240: what --reduce allowed each ankle, at the end of the run, from the same figure the LAND check applied.
     for (const d of drift) say(`  REDUCE ${ankleDriftLine(d)}`);
 
-    assertReportInputs([rigSnapshot,mapSnapshot,poseSnapshot]);
-    if (shoulder !== null) assertReportInputs(shoulder.snapshots);
+    recheckInputs();
     const options = resolvedOptions(inputs);
     const reportText = writeReport({
         spec: 'rig-pose-report/1',
@@ -236,20 +248,16 @@ export function runRetarget(a: RetargetArgs, log: (line: string) => void): RunRe
     checkGatedPaths(inputs, g1.build, doc.pages, f.frames);
     if (a.build !== undefined) {
       // Built again where it will live, not copied: rigc's page paths are relative to the build (#18).
-      rmSync(a.build, { recursive: true, force: true });
-      const kept = buildInto(input.rig, join(dirname(g1.build), 'motion.json'), resolve(a.build), a.profile, undefined, a.images);
-      if (!kept.green) throw new Refusal([{ code: 'RIG_GATE', text: `rigc build into --build ${a.build} is red where the same build was green in scratch (exit ${kept.run.status}); nothing written` }, ...kept.fails.map((x) => ({ code: 'RIGC', text: x }))]);
-    }
-    // The kept build reads the rig again; its bytes must still match the report.
-    assertReportInputs([rigSnapshot,mapSnapshot,poseSnapshot]);
-    if (shoulder !== null) assertReportInputs(shoulder.snapshots);
-    if (a.build !== undefined) {
-      // #270: what made the build, beside it — the inputs as given with the bytes' hashes (the ones just
-      // re-checked), the versions, the options; `reference` only when the author gave one.
-      writeFileSync(join(a.build, PROVENANCE_FILE), buildRecord(inputs, rigc.version, options, reconstruction));
-      refreshBuildDirs(inputs);
+      replaceBuild(resolve(a.build), (out) => {
+        const kept = buildInto(input.rig, join(dirname(g1.build), 'motion.json'), out, a.profile, undefined, a.images);
+        if (!kept.green) throw new Refusal([{ code: 'RIG_GATE', text: `rigc build into --build ${a.build} is red where the same build was green in scratch (exit ${kept.run.status}); nothing written` }, ...kept.fails.map((x) => ({ code: 'RIGC', text: x }))]);
+        // The kept build reads the rig again; its bytes must still match the report.
+        recheckInputs();
+        writeFileSync(join(out, PROVENANCE_FILE), buildRecord(inputs, rigc.version, options, reconstruction));
+        refreshBuildDirs(inputs);
+      });
       say(`  RECORD ${PROVENANCE_FILE} written beside the build (reference: ${a.reference ?? 'none given'})`);
-    }
+    } else recheckInputs();
     for (const [dir, flags] of makeDirs) {
       mkdirSync(dir, { recursive: true });
       tell(madeLine(dir, flags));
@@ -264,6 +272,39 @@ export function runRetarget(a: RetargetArgs, log: (line: string) => void): RunRe
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
+}
+
+/** Keep the previous build recoverable until the replacement and its record are ready. */
+function replaceBuild(out: string, write: (out: string) => void): void {
+  const backup = lstatSync(out, { throwIfNoEntry: false }) === undefined
+    ? null
+    : mkdtempSync(join(dirname(out), '.rig-pose-build-'));
+  const prior = backup === null ? null : join(backup, 'previous');
+  if (backup !== null) {
+    try {
+      renameSync(out, prior!);
+    } catch (error) {
+      rmSync(backup, { recursive: true, force: true });
+      throw error;
+    }
+  }
+  try {
+    write(out);
+  } catch (error) {
+    // On a first build, retain the green model as evidence of what the gate
+    // consumed if the inputs changed. It has no provenance record or report.
+    if (prior === null && error instanceof Refusal && error.problems.some(p => p.code === 'REPORT_INPUTS_CHANGED')) throw error;
+    try {
+      rmSync(out, { recursive: true, force: true });
+      if (prior !== null) renameSync(prior, out);
+    } catch (restoreError) {
+      const original = error instanceof Refusal ? error.problems : [{ code: 'RIG_BUILD', text: String(error) }];
+      throw new Refusal([...original, { code: 'ARG_PATH', text: `--build ${out}: could not roll back the failed build${prior === null ? '' : `; the previous build is at ${prior}`}: ${String(restoreError)}` }]);
+    }
+    if (backup !== null) rmSync(backup, { recursive: true, force: true });
+    throw error;
+  }
+  if (backup !== null) rmSync(backup, { recursive: true, force: true });
 }
 
 /**

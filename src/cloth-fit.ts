@@ -8,6 +8,7 @@ import { poseRawAnimationEach, physicsClockStep } from '@rig-c/core/core';
 import type { JointMap } from './map.ts';
 import { pointAt } from './map.ts';
 import { discoverSkirtPhysics, SKIRT_PHYSICS_GRID } from './cloth-physics.ts';
+import { checkPhysicsValues, FITTED_PHYSICS_PROPS } from './cloth-physics-values.ts';
 import { hipOf, wrap } from './retarget.ts';
 import { clothStepCount, checkClothPhysicsSteps, poseSkirtFrame } from './cloth-measure.ts';
 import { countFoldedTriangles } from './cloth-folds.ts';
@@ -43,6 +44,11 @@ export function fitSkirtPhysics(
       p.add('CLOTH_FIT_WINDOWS', `${refWhere}: window at index ${i} is missing; expected a named time interval`);
       continue;
     }
+    const missing = ['name', 'from', 'to'].find(key => !Object.hasOwn(w, key));
+    if (missing !== undefined || typeof w.name !== 'string') {
+      p.add('CLOTH_FIT_WINDOWS', `${refWhere}: window at index ${i} lacks an explicit ${missing ?? 'string name'}; expected a named time interval`);
+      continue;
+    }
     if (windowNames.has(w.name)) p.add('CLOTH_FIT_WINDOWS', `${refWhere}: window "${w.name}" occurs twice; each report window needs a unique name`);
     windowNames.add(w.name);
     if (!Number.isFinite(w.from) || !Number.isFinite(w.to) || w.from < 0 || w.to <= w.from) {
@@ -57,10 +63,16 @@ export function fitSkirtPhysics(
   if ('problem' in hips) {
     p.add('CLOTH_HIP', `${mapWhere}: ${hips.problem}`);
   }
+  // The poser resolves each walk by name, so a duplicate would step the first clip twice.
+  const animationNames = new Set<string>();
   for (const [i, a] of doc.animations.entries()) {
     if (!Object.hasOwn(doc.animations, i) || a == null) {
       p.add('CLOTH_ANIMATION', `${opts.rigWhere}: animation at index ${i} is missing; the fold check needs every animation`);
-    } else if (a.name !== opts.animation && !(a.timelines.duration >= 0)) {
+      continue;
+    }
+    if (animationNames.has(a.name)) p.add('CLOTH_ANIMATION', `${opts.rigWhere}: animation "${a.name}" occurs twice; the fold check needs unique animation names`);
+    animationNames.add(a.name);
+    if (a.name !== opts.animation && !(a.timelines.duration >= 0)) {
       p.add('CLOTH_ANIMATION', `animation "${a.name}" in ${opts.rigWhere} has duration ${a.timelines.duration} s; the fold check needs a non-negative duration`);
     }
   }
@@ -90,15 +102,7 @@ export function fitSkirtPhysics(
     : [(hips as { points: [string, string] }).points[1], (hips as { points: [string, string] }).points[0]];
 
   // Build Candidate 0 (rig's own setup values) + grid candidates (1 .. grid.length).
-  const grid = opts.grid ?? SKIRT_PHYSICS_GRID;
-  for (let i = 0; i < grid.length; i++) {
-    if (!Object.hasOwn(grid, i) || grid[i] == null) {
-      p.add('CLOTH_FIT_CONSTRAINTS', `${opts.rigWhere}: candidate #${i + 1} is missing; expected a physics grid entry`);
-    }
-  }
-  p.throwIfAny();
-  const candidateDefs = fitCandidates(discovered, grid);
-
+  const candidateDefs = checkedCandidates(discovered, opts);
   const withTimelines = fitTimelines(doc, discovered, opts.rigWhere);
   const stepsByAnim = doc.animations.map((a, i) =>
     Array.from({ length: i === animIndex ? stepCount : clothStepCount(a.timelines.duration, fps, a.name, opts.rigWhere) }, () => dt),
@@ -143,7 +147,8 @@ export function fitSkirtPhysics(
       {},
       'animation',
       (pose, i) => {
-        const bones = new Map(pose.bones.map((b) => [b.name, b]));
+        const bones = new Map<string, RawPose['bones'][number]>();
+        for (const bone of pose.bones) bones.set(bone.name, bone);
         if (def.candidate === 0) {
           const pr = pointAt(bones, lengths, rSpec);
           const pl = pointAt(bones, lengths, lSpec);
@@ -246,4 +251,38 @@ export function fitSkirtPhysics(
   }
 
   return selectFit(evaluated, opts, doc, skirtSlots, stepsByAnim);
+}
+
+/** Check the links this rig uses before fitCandidates copies their values into plain records. */
+function checkedCandidates(
+  discovered: ReturnType<typeof discoverSkirtPhysics>['constraints'], opts: FitSkirtPhysicsOptions,
+) {
+  const p = new Problems();
+  const grid = opts.grid ?? SKIRT_PHYSICS_GRID;
+  const links = new Set<'root' | 'lower'>(discovered.map(d => d.link === 0 ? 'root' : 'lower'));
+  for (let i = 0; i < grid.length; i++) {
+    const entry = grid[i];
+    if (!Object.hasOwn(grid, i) || entry == null) {
+      p.add('CLOTH_FIT_CONSTRAINTS', `${opts.rigWhere}: candidate #${i + 1} is missing; expected a physics grid entry`);
+      continue;
+    }
+    for (const link of links) {
+      const params = entry[link];
+      if (!Object.hasOwn(entry, link) || params == null) {
+        p.add('CLOTH_FIT_CONSTRAINTS', `${opts.rigWhere}: candidate #${i + 1} lacks its own ${link} parameters`);
+        continue;
+      }
+      for (const key of FITTED_PHYSICS_PROPS) {
+        if (!Object.hasOwn(params, key)) p.add('CLOTH_FIT_CONSTRAINTS', `${opts.rigWhere}: candidate #${i + 1} ${link} lacks its own ${key} value`);
+      }
+    }
+  }
+  p.throwIfAny();
+  const candidateDefs = fitCandidates(discovered, grid);
+  // Discovery checked the setup. Apply the motion writer's float32 rules to the grid too.
+  for (const def of candidateDefs) {
+    if (def.candidate !== 0) checkPhysicsValues(p, `${opts.rigWhere}, candidate #${def.candidate}`, def.constraints);
+  }
+  p.throwIfAny();
+  return candidateDefs;
 }

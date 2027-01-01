@@ -4,7 +4,7 @@ import { Plate } from '@rig-c/core/plate';
 import { fitSkirtPhysics, type FitSkirtPhysicsOptions, type SkirtPhysicsGridEntry } from '../src/cloth.ts';
 import { readMap } from '../src/map.ts';
 import { readBelowCover, readPelvis, withPelvis } from '../src/pelvis.ts';
-import { POSE_SPACE, POSE_SPEC, type Joint, type PoseSequence } from '../src/pose.ts';
+import { POSE_SPACE, POSE_SPEC, readPoseSequence, writePoseSequence, type Joint, type PoseSequence } from '../src/pose.ts';
 
 const joint = (x: number, y: number): Joint => ({ state: 'observed', at: [x, y] });
 const hips = { r_hip: joint(16, 20), l_hip: joint(32, 20) };
@@ -85,6 +85,16 @@ test('a prototype cannot supply missing tilts', () => {
 
 test('finite angles must fit the sequence format', () => {
   for (const v of [Number.MAX_VALUE, -180]) expect(() => track(seq.frames, [null, v])).toThrow(/PELVIS_TRACK.*frame 1/);
+});
+
+test('rounding a valid pelvis tilt to a half turn writes the included endpoint', () => {
+  const reread = (tilt: number) => readPoseSequence(writePoseSequence(track(seq.frames, [null, tilt])), 'track');
+  expect(reread(180).frames[1]!.pelvisTilt).toBe(180);
+  expect(reread(-179.9994).frames[1]!.pelvisTilt).toBe(-179.999);
+  const invalid = track(seq.frames, [null, 0]);
+  invalid.frames[1]!.pelvisTilt = -180;
+  expect(() => readPoseSequence(writePoseSequence(invalid), 'track')).toThrow('POSE_PELVIS');
+  expect(reread(-179.9999).frames.map(f => f.pelvisTilt)).toEqual([null, 180]);
 });
 
 const map = readMap(JSON.stringify({
@@ -202,4 +212,78 @@ test('the fold pass checks the duration of other animations but permits a setup-
   ] });
   expect(extra(0).foldFree).toBe(1);
   expect(() => extra(-1)).toThrow(/CLOTH_ANIMATION.*idle.*-1/);
+});
+
+test('the border scan needs a complete plate with its own dimensions and pixels', () => {
+  expect(readPelvis(plate, hips, 'waistband')).toHaveProperty('tilt');
+  const short = Object.assign(new Plate(48, 64), { data: plate.data.subarray(0, -1) });
+  for (const bad of [short, Object.create(plate), new Plate(48.5, 64)]) {
+    const reading = readPelvis(bad, hips, 'waistband');
+    expect(reading).toMatchObject({ kind: 'unreadable plate', why: expect.stringContaining('RGBA') });
+    expect(readBelowCover(bad, hips)).toEqual({ reading, detail: null });
+  }
+});
+
+test('a missing person entry cannot disappear or supply a figure through the prototype', () => {
+  const frame = seq.frames[1]!;
+  const people = frame.people.slice();
+  expect(track([{ ...frame, people }], [0]).frames[0]!.people).toEqual(frame.people);
+  delete people[0];
+  expect(() => track([{ ...frame, people }], [0])).toThrow(/PELVIS_TRACK.*frame 0.*people\[0\]/);
+  Object.setPrototypeOf(people, frame.people);
+  expect(() => track([{ ...frame, people }], [0])).toThrow(/PELVIS_TRACK.*frame 0.*people\[0\]/);
+  expect(() => track([{ ...frame, people: [Object.create(frame.people[0]!)] }], [0]))
+    .toThrow(/PELVIS_TRACK.*frame 0.*people\[0\].*id/);
+});
+
+test('pelvis readings stay on explicit, finite, strictly increasing frame times', () => {
+  const [first, second] = seq.frames;
+  expect(track(seq.frames, [null, 0]).frames.map(f => f.t)).toEqual([0, 1]);
+  for (const t of [0, -1, NaN, Infinity]) {
+    expect(() => track([first!, { ...second!, t }], [null, 0])).toThrow(/PELVIS_TRACK.*frame 1.*time/);
+  }
+  expect(() => track([Object.create(first!)], [null])).toThrow(/PELVIS_TRACK.*frame 0.*time/);
+});
+
+test('fit window names and times must be declared on the interval itself', () => {
+  expect(fit({ windows: [{ ...windowA, name: '__proto__' }] }).checks).toBe(3);
+  for (const key of ['name', 'from', 'to'] as const) {
+    const window = { ...windowA };
+    Reflect.deleteProperty(window, key);
+    Object.setPrototypeOf(window, windowA);
+    expect(() => fit({ windows: [window] })).toThrow(new RegExp('CLOTH_FIT_WINDOWS.*index 0.*' + key));
+  }
+});
+
+test('the fold walk selects by name, so a second animation cannot hide behind the first', () => {
+  const doc = skirt();
+  const dance = doc.animations[0]!;
+  const idle = { ...dance, name: 'constructor' };
+  expect(fit({}, { ...doc, animations: [dance, idle] }).foldFree).toBe(1);
+  for (const duplicate of [dance, idle]) {
+    expect(() => fit({}, { ...doc, animations: [dance, idle, duplicate] }))
+      .toThrow(new RegExp('CLOTH_ANIMATION.*' + duplicate.name + '.*twice'));
+  }
+});
+
+test('each scored grid candidate must also be representable in the emitted motion', () => {
+  const evaluate = (root: typeof params) => fit({ grid: [{ ...entry, root }] });
+  expect(evaluate({ ...params, strength: 0 }).evaluated).toBe(2);
+  expect(() => evaluate({ ...params, strength: Number.MIN_VALUE }))
+    .toThrow(/CLOTH_FIT_CONSTRAINTS.*candidate #1.*sway.*strength.*underflow/);
+  expect(() => evaluate({ ...params, mass: -1 }))
+    .toThrow(/CLOTH_FIT_CONSTRAINTS.*candidate #1.*sway.*mass.*positive/);
+});
+
+test('a grid cannot borrow a fitted parameter or an entire link from a prototype', () => {
+  const root = { ...params };
+  Reflect.deleteProperty(root, 'strength');
+  Object.setPrototypeOf(root, params);
+  expect(fit({ grid: [entry] }).evaluated).toBe(2);
+  expect(() => fit({ grid: [{ ...entry, root }] })).toThrow(/CLOTH_FIT_CONSTRAINTS.*candidate #1.*root.*strength/);
+  const missing = { ...entry };
+  Reflect.deleteProperty(missing, 'root');
+  expect(() => fit({ grid: [missing] })).toThrow(/CLOTH_FIT_CONSTRAINTS.*candidate #1.*root/);
+  Object.setPrototypeOf(missing, entry);
+  expect(() => fit({ grid: [missing] })).toThrow(/CLOTH_FIT_CONSTRAINTS.*candidate #1.*root/);
 });

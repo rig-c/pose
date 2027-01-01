@@ -6,7 +6,7 @@
  * refusal names the rule, the object, the value found and the value required,
  * and the exit code says which kind of outcome it was.
  */
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import pkg from './package.json' with { type: 'json' };
 import { cleanFromFlags } from './src/cli-clean.ts';
 import { flipOf, shortOf, legScaleOf, depthShadeOf, depthShadeChainsOf, depthScaleOf, stanceOf, floorOf, reduceOf } from './src/cli-retarget.ts';
@@ -400,24 +400,29 @@ Exit codes: 0 written (compare: compared), 1 refused (every reason printed), 2 b
  */
 function parseFlags(argv: string[], flags: readonly string[], switches: readonly string[], aliases: Readonly<Record<string, string>> = {}): Map<string, string> {
   const out = new Map<string, string>();
-  const spelled = new Map<string, string>();
+  // An agreeing pair records null: both spellings have now been used.
+  const spelled = new Map<string, string | null>();
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     if (!a.startsWith('--')) throw new Usage(`unexpected argument "${a}"`);
     const name = a.slice(2);
     if (switches.includes(name)) {
+      if (out.has(name)) throw new Usage(`${a} is given twice`);
       out.set(name, 'true');
       continue;
     }
-    const flag = aliases[name] ?? name;
+    const flag = Object.hasOwn(aliases, name) ? aliases[name]! : name;
     if (!flags.includes(flag)) throw new Usage(`unknown flag ${a}; the flags are ${[...flags, ...Object.keys(aliases), ...switches].map((f) => `--${f}`).join(', ')}`);
     const v = argv[++i];
-    if (v === undefined || v.startsWith('--')) throw new Usage(`${a} needs a value`);
+    if (v === undefined || v === '' || v.startsWith('--')) throw new Usage(`${a} needs a value`);
     const before = spelled.get(flag);
-    if (before === a) throw new Usage(`${a} is given twice`);
+    if (before === a || before === null) throw new Usage(`${a} is given twice`);
     if (before !== undefined) {
       const prior = out.get(flag)!;
-      if (prior === v) continue;
+      if (prior === v) {
+        spelled.set(flag, null);
+        continue;
+      }
       // One of the two is the flag's own name and the other its alias: the line names the flag first.
       const [own, ownV, alias, aliasV] = before === `--${flag}` ? [before, prior, a, v] : [a, v, before, prior];
       throw new Usage(`${own} "${ownV}" and ${alias} "${aliasV}" are both given and differ; ${alias} is another name for ${own}, so give one`);
@@ -467,6 +472,10 @@ function retargetArgs(argv: string[]): RetargetArgs {
   if (drawOrder !== undefined && drawOrder !== 'depth') throw new Usage(`--draw-order is "${drawOrder}"; it must be depth (the order is keyed from the sequence's depth, rig-c/pose#304)`);
   const name = f.get('name') ?? 'dance';
   if (!/^[A-Za-z0-9_.-]+$/.test(name)) throw new Usage(`${argv.includes('--name') || !argv.includes('--animation') ? '--name' : '--animation'} is "${name}"; an animation name here is letters, digits, _ . -`);
+  // These numeric flags accept zero, so Number's conversion of whitespace to zero needs its own check.
+  for (const flag of ['min-score', 'bend-tolerance', 'switch-tolerance', 'switch-min', 'floor']) {
+    if (f.get(flag)?.trim() === '') throw new Usage(`--${flag} is blank; it must be a number`);
+  }
   const parsed: RetargetArgs = {
     rig: need(f, 'rig'),
     map: need(f, 'map'),
@@ -554,6 +563,26 @@ function runClean(argv: string[], say: (l: string) => void): void {
   cleanFromFlags(f, say);
 }
 
+function convertPath<T>(flag: '--coco' | '--out', path: string, io: () => T): T {
+  try {
+    return io();
+  } catch (e) {
+    if (!(e instanceof Error) || !('code' in e)) throw e;
+    throw new Refusal([{ code: 'ARG_PATH', text: `${flag} ${path} — ${e.message}` }]);
+  }
+}
+
+function checkConvertPaths(input: string, out: string, p: Problems): void {
+  const source = convertPath('--coco', input, () => statSync(input, { bigint: true }));
+  if (!source.isFile()) p.add('ARG_PATH', `--coco ${input} is not a regular file`);
+  const target = convertPath('--out', out, () => statSync(out, { bigint: true, throwIfNoEntry: false }));
+  if (target === undefined) return;
+  if (!target.isFile()) p.add('ARG_PATH', `--out ${out} is not a regular file`);
+  else if (source.ino !== 0n ? source.dev === target.dev && source.ino === target.ino : realpathSync(input) === realpathSync(out)) {
+    p.add('ARG_PATH', `--out ${out} aliases --coco ${input}; choose a distinct output file`);
+  }
+}
+
 export function main(argv: string[]): number {
   const [cmd, ...rest] = argv;
   if (cmd === undefined || cmd === '--help' || cmd === '-h' || cmd === 'help') {
@@ -605,11 +634,17 @@ export function main(argv: string[]): number {
       const input = need(f, 'coco');
       const out = need(f, 'out');
       const p = new Problems();
-      const outDirs = planOutDirs([['--out', out]], p);
+      const outDirs = convertPath('--out', out, () => planOutDirs([['--out', out]], p));
       p.throwIfAny();
-      const seq = convertCoco17(readFileSync(input, 'utf8'), input);
-      makeOutDirs(outDirs, (l) => process.stdout.write(`${l}\n`));
-      writeFileSync(out, writePoseSequence(seq));
+      checkConvertPaths(input, out, p);
+      p.throwIfAny();
+      const source = convertPath('--coco', input, () => readFileSync(input, 'utf8'));
+      const seq = convertCoco17(source, input);
+      const bytes = writePoseSequence(seq);
+      convertPath('--out', out, () => {
+        makeOutDirs(outDirs, (l) => process.stdout.write(`${l}\n`));
+        writeFileSync(out, bytes);
+      });
       process.stdout.write(`rig-pose convert: ${seq.frames.length} frame(s) of COCO-17 → body-18; wrote ${out}\n`);
       return 0;
     }
@@ -649,7 +684,15 @@ export function main(argv: string[]): number {
     }
     process.stderr.write(`rig-pose: unknown command "${cmd}" — the commands are: pelvis, clean, retarget, convert, compare, cloth, extract\n`);
     return 2;
-  } catch (e) {
+  } catch (error) {
+    let e = error;
+    if ((cmd === 'clean' || cmd === 'pelvis') && error instanceof Error && 'syscall' in error && 'path' in error) {
+      const flag = ['--pose', '--pelvis-keys', '--frames'].find(name => {
+        const i = rest.indexOf(name);
+        return i >= 0 && rest[i + 1] === error.path;
+      });
+      if (flag) e = new Refusal([{ code: 'ARG_PATH', text: `${flag} ${error.path} — ${error.message}` }]);
+    }
     if (e instanceof Usage) {
       process.stderr.write(`rig-pose ${cmd}: ${e.message} (rig-pose --help)\n`);
       return 2;
