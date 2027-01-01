@@ -61,20 +61,25 @@ import type { Rest } from './map.ts';
 import type { Posing, PathPose } from './legs-matrix.ts';
 import { restMatrix, mul, rot, scaleX, determinant, inv, apply, poseNoScale, DEG } from './legs-matrix.ts';
 import type {
-  Pt, M2, LegScale, ClampedScaleRun, Side, Feet, Lowered, Step, SpeedSignal, Contact,
+  Pt, M2, LegScale, ClampedScaleRun, Side, Feet, Step, SpeedSignal, Contact,
   SupportSignal, Floor, BlendFrame, Closure, StanceLower, StancePosed,
   Stance, StanceState, StanceRun,
 } from './legs-model.ts';
 import {
-  percentile, STRAIGHT_PERCENTILE, SIDES, STILL_FRAMES, STILL_SPEED, JUMP_FRAMES,
-  STEP_SPEED, PLANT_SWITCH, PLANT_SWITCH_SECONDS, DEPTH_BAND, PLANT_BLEND, STANCE_BOUNDS,
+  percentile, STRAIGHT_PERCENTILE, SIDES, STILL_SPEED, JUMP_FRAMES,
+  PLANT_SWITCH, PLANT_SWITCH_SECONDS, PLANT_BLEND, STANCE_BOUNDS,
 } from './legs-model.ts';
 import { runs, rangeOf, hipStepOf } from './legs-floor.ts';
+import { sortedMedian } from './measurement-math.ts';
 import { Problems } from './problems.ts';
 import { frontalSupports, liftSignals } from './legs-support-signals.ts';
-import { fitStance, type StanceReading } from './legs-stance-fit.ts';
+import { groundSpeeds, stepSpeeds } from './legs-ankle-speed.ts';
+import { loweredRuns, sideRuns, stanceHeights, trackedSides } from './legs-support-runs.ts';
+import { closeHeights, cycleDrift } from './legs-loop.ts';
+import { fitStance } from './legs-stance-fit.ts';
 import { projectFigureScale } from './legs-figure-scale.ts';
 
+export { closeHeights } from './legs-loop.ts';
 export { FROZEN_STEP_PX, FROZEN_MIN_FRAMES } from './legs-figure-scale.ts';
 export { scaleSupport } from './legs-support-scale.ts';
 export type {
@@ -179,11 +184,15 @@ export function legScaleOf(lengths: readonly number[], limits: [number, number],
   if (invalid >= 0) problems.add('LEGS_MAP', `segment has length ${lengths[invalid]}px on frame ${invalid}; scale needs finite nonnegative lengths`);
   problems.throwIfAny();
   const ratio = lengths.map((l) => l / straight);
+  const overflow = ratio.findIndex((r) => !Number.isFinite(r));
+  if (overflow >= 0) {
+    problems.add('LEGS_MAP', `segment length ${lengths[overflow]}px divided by ${straight}px on frame ${overflow} gives ${ratio[overflow]}; scale needs a finite ratio`);
+    problems.throwIfAny();
+  }
   const scale = ratio.map((r) => Math.min(Math.max(r, limits[0]), limits[1]));
   const asked = ratio.map((r) => Math.min(r, limits[1]));
   const sorted = [...ratio].sort((a, b) => a - b);
-  const mid = sorted.length >> 1;
-  const median = sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+  const median = sortedMedian(sorted);
   const low = runs(ratio.map((r) => r < limits[0]));
   const high = runs(ratio.map((r) => r > limits[1]));
   const spanAsked = ([a, b]: [number, number]): { min: number; max: number } => {
@@ -238,14 +247,7 @@ function heightSupportsOf(ankle: Record<Side, readonly Pt[]>, hip: Record<Side, 
   if (inPlace || !lowerAnkle) return readSupports(ankle, hip, times, secondsOf, inPlace, false).feet;
   const { feet, released } = readSupports(ankle, hip, times, secondsOf, false, true);
   const before = readSupports(ankle, hip, times, secondsOf, false, false).feet.support;
-  const lowered: Lowered[] = [];
-  feet.support.forEach((now, i) => {
-    const was = before[i] ?? null;
-    if (was === now) return;
-    const last = lowered[lowered.length - 1];
-    if (last !== undefined && last.frames[1] === i - 1 && last.was === was && last.now === now) last.frames[1] = i;
-    else lowered.push({ frames: [i, i], was, now, ...(now === null ? { cause: released.includes(i) ? ('released' as const) : ('higher' as const) } : {}) });
-  });
+  const lowered = loweredRuns(feet, before, released);
   return { ...feet, lowered };
 }
 
@@ -260,16 +262,7 @@ function readSupports(ankle: Record<Side, readonly Pt[]>, hip: Record<Side, read
   for (const j of jumps) while (j[0] > 1 && up[0]![j[0] - 1] && up[1]![j[0] - 1] && midY[j[0] - 1]! < midY[j[0] - 2]!) j[0]--;
   const jump = new Array<boolean>(n).fill(false);
   for (const [a, b] of jumps) for (let i = a; i <= b; i++) jump[i] = true;
-  // Ankle speeds, leg lengths a frame (0 on the first frame).
-  const speed = {} as Record<Side, number[]>;
-  for (const s of SIDES) speed[s] = ankle[s].map((a, i) => (i === 0 ? 0 : Math.hypot(a[0] - ankle[s][i - 1]![0], a[1] - ankle[s][i - 1]![1]) / legLength[s]));
-  // In place (rig-c/pose#92) the supporting foot follows its own track instead of being held, so a
-  // moving ankle has no plant to drag and nothing is released: no step, and every foot is free.
-  const moving = (s: Side, i: number) => !inPlace && speed[s][i]! > STEP_SPEED;
-  const still = (s: Side, i: number) => {
-    for (let k = i - STILL_FRAMES + 1; k <= i; k++) if (k >= 0 && !(speed[s][k]! < STILL_SPEED)) return false;
-    return true;
-  };
+  const { moving, still } = stepSpeeds(ankle, legLength, inPlace);
   const support: Array<Side | null> = new Array<Side | null>(n).fill(null);
   const trkAt: Array<Side | null> = new Array<Side | null>(n).fill(null);
   const changes: Feet['changes'] = [];
@@ -350,22 +343,8 @@ function readSupports(ankle: Record<Side, readonly Pt[]>, hip: Record<Side, read
     }
     support[i] = cur;
   }
-  const supports: Feet['supports'] = [];
-  for (let i = 0; i < n; i++) {
-    const s = support[i];
-    if (s === null || s === undefined) continue;
-    const last = supports[supports.length - 1];
-    if (last !== undefined && last.side === s && last.frames[1] === i - 1) last.frames[1] = i;
-    else supports.push({ side: s, frames: [i, i] });
-  }
-  const tracked: Array<{ side: Side; frames: [number, number] }> = [];
-  for (let i = 0; i < n; i++) {
-    const s = trkAt[i];
-    if (s === null || s === undefined) continue;
-    const last = tracked[tracked.length - 1];
-    if (last !== undefined && last.side === s && last.frames[1] === i - 1) last.frames[1] = i;
-    else tracked.push({ side: s, frames: [i, i] });
-  }
+  const supports = sideRuns(support);
+  const tracked = sideRuns(trkAt);
   return { feet: { legLength, support, supports, jumps, steps, changes, ...(tracked.length > 0 ? { tracked } : {}) }, released };
 }
 
@@ -386,25 +365,7 @@ function readSupports(ankle: Record<Side, readonly Pt[]>, hip: Record<Side, read
  */
 export function speedSignalOf(ankle: Record<Side, readonly Pt[]>, feet: Pick<Feet, 'legLength' | 'jumps'>): SpeedSignal {
   const n = ankle.r.length;
-  const jump = new Array<boolean>(n).fill(false);
-  for (const [a, b] of feet.jumps) for (let i = a; i <= b; i++) jump[i] = true;
-  const step = (s: Side, i: number): number | null => (i < 1 || i >= n || jump[i] || jump[i - 1] ? null : ankle[s][i]![1] - ankle[s][i - 1]![1]);
-  const ground = {} as Record<Side, number>;
-  for (const s of SIDES) {
-    const xs: number[] = [];
-    for (let i = 1; i < n; i++) {
-      const v = step(s, i);
-      if (v !== null) xs.push(v);
-    }
-    ground[s] = xs.length === 0 ? 0 : percentile(xs, 0.5);
-  }
-  const withGround = (s: Side, i: number): boolean => {
-    const v = step(s, i);
-    return v !== null && Math.abs(v - ground[s]) < STILL_SPEED * feet.legLength[s];
-  };
-  const mean = (feet.legLength.r + feet.legLength.l) / 2;
-  // rig-c/pose#369: a foot higher than the other by DEPTH_BAND leg lengths or more is off the floor, whatever its speed.
-  const aloft = (s: Side, i: number) => ankle[s === 'r' ? 'l' : 'r'][i]![1] - ankle[s][i]![1] >= DEPTH_BAND * mean;
+  const { jump, ground, withGround, mean, aloft } = groundSpeeds(ankle, feet, n);
   const down = (s: Side, i: number) => (withGround(s, i) || withGround(s, i + 1)) && !aloft(s, i);
   const contact: Contact[] = [];
   const contradict: number[] = [];
@@ -572,49 +533,11 @@ export function closeLoop(hip: Pt[], supports?: Feet['supports']): Closure {
   if (n <= 1) return { drift: 0, frames: n };
   let perFrame = (hip[n - 1]![0] - hip[0]![0]) / (n - 1);
   if (supports !== undefined && supports.length > 0) {
-    const bySide: Record<Side, number[]> = { r: [], l: [] };
-    for (const sp of supports) {
-      if (sp.frames[0] > 0) bySide[sp.side].push(sp.frames[0]);
-    }
-    const starts = bySide.r.length >= bySide.l.length ? bySide.r : bySide.l;
-    if (starts.length >= 2) {
-      const period = Math.round((starts[starts.length - 1]! - starts[0]!) / (starts.length - 1));
-      const cycles = period > 0 ? Math.floor((n - 1) / period) : 0;
-      if (cycles >= 1 && cycles * period < n) {
-        const span = cycles * period;
-        perFrame = (hip[span]![0] - hip[0]![0]) / span;
-      }
-    }
+    perFrame = cycleDrift(hip, supports, n, perFrame);
   }
   const drift = perFrame * (n - 1);
   for (let i = 0; i < n; i++) hip[i]![0] -= perFrame * i;
   return { drift, frames: n };
-}
-
-/**
- * The planted heights of an in-place loop's support spans, their drift over the
- * cycles closed (rig-c/pose#285). A span's planted height is chained from the
- * span before it through the hand-over frame, and support passes only to a foot
- * already lower than the other, so every hand-over steps the chain the same way:
- * over identical cycles the heights descend as a staircase while the picture's
- * floor stays where it is. As `closeLoop` closes the hip's x, the drift between
- * matching phases — the first and the last span of the side with more spans not
- * starting on frame 0, a whole number of cycles apart — is taken out linearly by
- * each span's first frame, so span k and the span a cycle later have one height
- * and what stays is the within-cycle difference between the two feet. Fewer than
- * two such spans: nothing to close, the heights as read.
- */
-export function closeHeights(heights: readonly number[], supports: Feet['supports']): number[] {
-  const bySide: Record<Side, number[]> = { r: [], l: [] };
-  supports.forEach((sp, k) => {
-    if (sp.frames[0] > 0) bySide[sp.side].push(k);
-  });
-  const ks = bySide.r.length >= bySide.l.length ? bySide.r : bySide.l;
-  if (ks.length < 2) return [...heights];
-  const a = ks[0]!;
-  const b = ks[ks.length - 1]!;
-  const perFrame = (heights[b]! - heights[a]!) / (supports[b]!.frames[0] - supports[a]!.frames[0]);
-  return heights.map((h, k) => h - perFrame * supports[k]!.frames[0]);
 }
 
 /**
@@ -627,8 +550,7 @@ function placeHip(feet: Feet, offset: (i: number, s: Side) => Pt, travel: (i: nu
   const hip: Pt[] = [];
   const anchors = new Map<number, number>();
   const blends: BlendFrame[] = [];
-  const tracked = new Array<Side | null>(n).fill(null);
-  for (const t of feet.tracked ?? []) for (let i = t.frames[0]; i <= t.frames[1]; i++) tracked[i] = t.side;
+  const tracked = trackedSides(feet, n);
   const trkX = trackFn ?? follow;
   /** How the hip is derived on a frame: held over a foot's anchor, tracking the lower foot on the floor (#119), or carried by the pose's travel from a frame's hip (and for a jump against `floorY`, carried so the landing frame meets the floor and frames inside the flight never go below it, #103). */
   type Mode =
@@ -830,15 +752,7 @@ export const STANCE_MIN_SECONDS = 0.1;
  */
 export function stanceOf(feet: Feet, ankle: Record<Side, readonly Pt[]>, tolerance: number, posed: (i: number, free?: Side) => StancePosed, secondsOf: (run: [number, number]) => number, lower?: StanceLower): Stance {
   const n = feet.support.length;
-  const tracked = new Array<Side | null>(n).fill(null);
-  for (const t of feet.tracked ?? []) for (let i = t.frames[0]; i <= t.frames[1]; i++) tracked[i] = t.side;
-  const read: Array<StanceReading | null> = new Array<StanceReading | null>(n).fill(null);
-  for (let i = 0; i < n; i++) {
-    const s = feet.support[i] ?? tracked[i] ?? null;
-    if (s === null) continue;
-    const f: Side = s === 'r' ? 'l' : 'r';
-    read[i] = { state: 'both', side: f, height: (ankle[s][i]![1] - ankle[f][i]![1]) / feet.legLength[f] };
-  }
+  const read = stanceHeights(feet, ankle, n);
   // Blocks of consecutive frames with one free side. Inside a block the state changes only when the
   // other state's condition (out of the stance: |h| past the tolerance; planted again: |h| under
   // STANCE_RELEASE of it) holds for STANCE_MIN_SECONDS; a shorter crossing with the current state on

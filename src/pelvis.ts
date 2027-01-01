@@ -46,20 +46,21 @@
  * frames (fractional ones too, #294), linear between them (the short way round)
  * and held outside them.
  */
-import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { readPlate, type Plate } from '@rig-c/core/plate';
+import { readFileSync, writeFileSync } from 'node:fs';
+import type { Plate } from '@rig-c/core/plate';
 import { type Body18 } from './joints.ts';
 import { personTrack, readPoseSequence, writePoseSequence, type Joint } from './pose.ts';
 import { Problems } from './problems.ts';
 import { pictureAngle, wrap } from './retarget.ts';
 import { makeOutDirs, planOutDirs } from './outdir.ts';
-import { type Pt, type RGB, type PelvisMode, PELVIS_MODES, FIGURE_DIFF, GARMENT_DIFF, HOLD, DITHER_RADIUS, MAX_TILT, MIN_COVER, MAX_RMS, CUE_SPREAD, type Reading, type CueTilts, type CueDetail, type Frame, diff, median, fitLine } from './pelvis-frame.ts';
+import { type Pt, type RGB, type PelvisMode, PELVIS_MODES, FIGURE_DIFF, GARMENT_DIFF, HOLD, DITHER_RADIUS, MIN_COVER, MAX_RMS, CUE_SPREAD, type Reading, type CueTilts, type CueDetail, type Frame, diff, median, fitLine } from './pelvis-frame.ts';
 import { toBandTop, notTheBand } from './pelvis-band.ts';
 import { meanOf, readGarment, hemPoints, thighRoots } from './pelvis-garment.ts';
 import { readPelvisKeys } from './pelvis-keys.ts';
+import { describePictures, readPictures, swingOf } from './pelvis-pictures.ts';
 import { pelvisRegion } from './pelvis-region.ts';
-import { declinedRuns, viaNote, withPelvis } from './pelvis-track.ts';
+import { silhouette } from './pelvis-silhouette.ts';
+import { withPelvis } from './pelvis-track.ts';
 
 export { withPelvis } from './pelvis-track.ts';
 export { PELVIS_MODES, type PelvisMode, PELVIS_KEYS_SPEC, FIGURE_DIFF, GARMENT_DIFF, HOLD, DITHER_RADIUS, MAX_TILT, MIN_COVER, MAX_RMS, ARM_RADIUS, MIN_SPAN, CLIMB_SPREAD, MAX_CLOTH, CUE_SPREAD, LEG_AT, LEAVE, type Reading, type CueTilts, type CueDetail } from './pelvis-frame.ts';
@@ -71,16 +72,26 @@ function tiltOf(m: number, rHip: Pt, lHip: Pt): number {
   return pictureAngle([0, 0], d);
 }
 
+/** An in-frame midpoint alone cannot bound the area searched by a hip-width patch. */
+function readingRegion(plate: Plate, joints: Partial<Record<Body18, Joint>>) {
+  const region = pelvisRegion(plate, joints);
+  const diagonal = Math.hypot(plate.width, plate.height);
+  if (region.kind === undefined && !(region.span <= diagonal)) {
+    return { kind: 'hips outside the frame', why: `r_hip (${region.rHip}) and l_hip (${region.lHip}) give a span of ${region.span} px; the frame diagonal is ${diagonal.toFixed(1)} px` };
+  }
+  return region;
+}
+
 /**
  * Read one frame. `joints` are in the frame's own pixels (a sequence's camera
  * already undone). Pure: the same plate and joints read the same tilt.
  */
 export function readPelvis(plate: Plate, joints: Partial<Record<Body18, Joint>>, mode: PelvisMode): Reading {
   if (!PELVIS_MODES.includes(mode)) throw new Error(`PELVIS_MODE: got "${mode}", expected ${PELVIS_MODES.join(', ')}`);
-  const region = pelvisRegion(plate, joints);
+  const region = readingRegion(plate, joints);
   if (region.kind !== undefined) return region;
   const { f, c, span, x0, x1, cols, rHip, lHip, pt } = region;
-  if (mode === 'silhouette') return silhouette(f, c, span, x0, x1, cols, rHip, lHip);
+  if (mode === 'silhouette') return silhouette(tiltOf, f, c, span, x0, x1, cols, rHip, lHip);
   if (mode === 'waistband') return waistband(f, c, span, x0, x1, cols, rHip, lHip);
   return belowCover(f, c, span, x0, x1, cols, rHip, lHip, pt).reading;
 }
@@ -90,60 +101,10 @@ export function readPelvis(plate: Plate, joints: Partial<Record<Body18, Joint>>,
  * the frame is declined before any cue is read (no hips, side-on, outside the frame); the reading is `readPelvis`'s.
  */
 export function readBelowCover(plate: Plate, joints: Partial<Record<Body18, Joint>>): { reading: Reading; detail: CueDetail | null } {
-  const region = pelvisRegion(plate, joints);
+  const region = readingRegion(plate, joints);
   if (region.kind !== undefined) return { reading: region, detail: null };
   const { f, c, span, x0, x1, cols, rHip, lHip, pt } = region;
   return belowCover(f, c, span, x0, x1, cols, rHip, lHip, pt);
-}
-
-function silhouette(f: Frame, c: Pt, span: number, x0: number, x1: number, cols: number, rHip: Pt, lHip: Pt): Reading {
-  const yA = Math.max(1, Math.floor(c[1] - span));
-  const yB = Math.min(f.h - 2, Math.ceil(c[1] + span));
-  const figure = (x: number, y: number) => !f.masked(x, y) && diff(f.rgb(x, y), f.bg) > FIGURE_DIFF;
-  const ground = (x: number, y: number) => !f.masked(x, y) && diff(f.rgb(x, y), f.bg) <= FIGURE_DIFF;
-  const edges: Pt[] = [];
-  for (let y = yA; y <= yB; y++) {
-    for (let x = Math.max(1, x0); x <= Math.min(f.w - 2, x1); x++) {
-      if (figure(x, y) && (ground(x - 1, y) || ground(x + 1, y) || ground(x, y - 1) || ground(x, y + 1))) edges.push([x, y]);
-    }
-  }
-  if (edges.length === 0) return { kind: 'no edge near the hips', why: `no edge of the figure within ${span.toFixed(0)} px of the hips' height across the hip span (the pelvis blank, or the figure the background's colour there)` };
-  // Every line within ±MAX_TILT of level, at 0.5° and 1 px: the edge pixels within 1 px of it (its score), and the columns of the span they cover.
-  const R = Math.ceil(2 * span) + 2;
-  const bins = 2 * R + 1;
-  let best = { count: -1, cover: 0, a: 0, rho: 0 };
-  const mark = new Uint8Array(bins * cols);
-  const hist = new Int32Array(bins);
-  for (let k = -2 * MAX_TILT; k <= 2 * MAX_TILT; k++) {
-    const a = (k / 2) * (Math.PI / 180);
-    const nx = -Math.sin(a);
-    const ny = Math.cos(a);
-    mark.fill(0);
-    hist.fill(0);
-    for (const [x, y] of edges) {
-      const b = Math.round(nx * (x - c[0]) + ny * (y - c[1])) + R;
-      if (b < 0 || b >= bins) continue;
-      mark[b * cols + (x - x0)] = 1;
-      hist[b]!++;
-    }
-    for (let b = 1; b < bins - 1; b++) {
-      const count = hist[b - 1]! + hist[b]! + hist[b + 1]!;
-      const rho = b - R;
-      // Ties: the line nearer the hips, then the more level, then the lower angle — a fixed order.
-      if (!(count > best.count || (count === best.count && (Math.abs(rho) < Math.abs(best.rho) || (Math.abs(rho) === Math.abs(best.rho) && Math.abs(k) < Math.abs(best.a)))))) continue;
-      let cover = 0;
-      for (let x = 0; x < cols; x++) if (mark[(b - 1) * cols + x]! | mark[b * cols + x]! | mark[(b + 1) * cols + x]!) cover++;
-      best = { count, cover, a: k, rho };
-    }
-  }
-  const share = best.cover / cols;
-  if (share < MIN_COVER) return { kind: 'no straight edge spans the hips', why: `the best line covers ${best.cover} of the ${cols} columns between them (${(100 * share).toFixed(0)}% < ${100 * MIN_COVER}%)` };
-  const a = (best.a / 2) * (Math.PI / 180);
-  const on = edges.filter(([x, y]) => Math.abs(-Math.sin(a) * (x - c[0]) + Math.cos(a) * (y - c[1]) - best.rho) <= 2.5);
-  const fit = fitLine(on);
-  if (fit === null) return { kind: 'no line', why: 'the best line\'s pixels do not fit a line (fewer than three, or one column)' };
-  if (fit.rms > MAX_RMS) return { kind: 'not a straight edge', why: `the best line's pixels lie ${fit.rms.toFixed(2)} px from it (root mean square > ${MAX_RMS}); not a straight edge` };
-  return { tilt: tiltOf(fit.m, rHip, lHip), cover: share, rms: fit.rms };
 }
 
 /** `out.fit`, when given, receives the edge read (rig-c/pose#342 looks at what lies above it). */
@@ -310,12 +271,6 @@ export function runPelvis(a: PelvisArgs, say: (l: string) => void): void {
   const track = personTrack(seq, a.person, a.pose);
   const person = a.person ?? [...new Set(seq.frames.flatMap((f) => f.people.map((q) => q.id)))].sort()[0]!;
   const n = seq.frames.length;
-  const swingOf = (vs: number[]) => {
-    if (vs.length === 0) return 0;
-    const first = vs[0]!;
-    const about = vs.map((v) => first + wrap(v - first));
-    return Math.max(...about) - Math.min(...about);
-  };
   if (a.keys !== undefined) {
     const tilt = readPelvisKeys(readFileSync(a.keys, 'utf8'), a.keys, n);
     say(`rig-pose pelvis: ${n} frame(s) of person "${person}" from ${a.pose}, from the hand keys in ${a.keys}`);
@@ -325,51 +280,8 @@ export function runPelvis(a: PelvisArgs, say: (l: string) => void): void {
     say(`  wrote ${a.out} (pelvisSource "keys", rig-pose-sequence/1.1)`);
     return;
   }
-  const dir = a.frames!;
-  const files = readdirSync(dir).filter((f) => /\.png$/i.test(f) && statSync(join(dir, f)).isFile()).sort((x, y) => (x < y ? -1 : x > y ? 1 : 0));
-  if (files.length !== n) p.add('PELVIS_FRAMES', `--frames ${dir} holds ${files.length} PNG file(s) and ${a.pose} ${n} frame(s); the frames are read one PNG per sequence frame, in file-name order`);
-  p.throwIfAny();
-  const readings: Reading[] = files.map((file, i) => {
-    const path = join(dir, file);
-    let plate: Plate;
-    try {
-      plate = readPlate(path);
-    } catch (e) {
-      p.add('PELVIS_FRAME', `${path} (frame ${i}): ${(e as Error).message}`);
-      return { kind: 'unreadable', why: 'unreadable' };
-    }
-    if (plate.width !== seq.width || plate.height !== seq.height) {
-      p.add('PELVIS_FRAME', `${path} (frame ${i}) is ${plate.width}×${plate.height} and the sequence's picture ${seq.width}×${seq.height}; the joints are in the frames' pixels`);
-      return { kind: 'size', why: 'size' };
-    }
-    // A sequence with a camera carries joints normalised to frame 0's: back into this frame's pixels, p = s·p′ + t.
-    const cam = seq.camera?.[i];
-    const joints = cam === undefined ? track[i]! : Object.fromEntries(Object.entries(track[i]!).map(([k, j]) => [k, j.at === undefined ? j : { ...j, at: [cam.s * j.at[0] + cam.tx, cam.s * j.at[1] + cam.ty] }]));
-    return readPelvis(plate, joints, a.mode);
-  });
-  p.throwIfAny();
-  const tilt = readings.map((r) => ('tilt' in r ? r.tilt : null));
-  const read = tilt.filter((v): v is number => v !== null);
-  say(`rig-pose pelvis: ${n} frame(s) of person "${person}" from ${a.pose}, read by ${a.mode} off ${dir} (${files.length} PNG)`);
-  if (a.mode === 'below-cover') {
-    // rig-c/pose#342: every frame's cues, read or not, so a decline or a reading can be checked cue by cue.
-    const fmt = (v: number | 'covered' | null) => (v === null ? 'not read' : v === 'covered' ? 'covered' : `${v >= 0 ? '+' : ''}${v.toFixed(2)}°`);
-    readings.forEach((r, i) => {
-      if (!('tilt' in r) || r.cues === undefined) return;
-      // The hips stay out of the vote; their sign is printed beside the fit, and an opposite sign is warned.
-      const sign = (v: number) => (Math.abs(v) < 0.5 ? '0' : v > 0 ? '+' : '−');
-      say(`  CUES frame ${i}: hem ${fmt(r.cues.hem)}, roots ${fmt(r.cues.roots)}, band ${fmt(r.cues.band)}, hips ${fmt(r.cues.hips)} (not fitted) → ${fmt(r.tilt)}; hips sign ${sign(r.cues.hips)}, fit sign ${sign(r.tilt)}`);
-      if (sign(r.cues.hips) !== '0' && sign(r.tilt) !== '0' && sign(r.cues.hips) !== sign(r.tilt)) say(`  HIPS-SIGN frame ${i}: the hip keypoints tilt ${fmt(r.cues.hips)}, opposite the fit's ${fmt(r.tilt)} (the hips are not fitted)`);
-    });
-  }
-  for (const d of declinedRuns(readings)) say(`  DECLINED frame${d.from === d.to ? ` ${d.from}` : `s ${d.from}–${d.to}`} (${d.to - d.from + 1}): ${d.kind} — ${d.same ? d.why : `frame ${d.from}: ${d.why}; the figures differ frame to frame`}`);
-  if (read.length > 0) {
-    const covers = readings.flatMap((r) => ('tilt' in r ? [r.cover] : []));
-    const rms = readings.flatMap((r) => ('tilt' in r ? [r.rms] : []));
-    say(`  PELVIS ${a.mode} read ${read.length} of ${n} frame(s), ${n - read.length} declined (null: marked, not guessed); swing ${swingOf(read).toFixed(2)}° over the frames read (Spine degrees, r_hip → l_hip); cover ${(100 * Math.min(...covers)).toFixed(0)}–${(100 * Math.max(...covers)).toFixed(0)}% of the hip span, fit within ${Math.max(...rms).toFixed(2)} px${viaNote(readings)}`);
-  } else {
-    say(`  PELVIS ${a.mode} read none of the ${n} frame(s) (every frame null: marked, not guessed); retarget keys the hip line and its PELVIS line says so`);
-  }
+  const pictures = readPictures(a, seq, track, p, readPelvis);
+  const tilt = describePictures(a, person, n, pictures, say);
   makeOutDirs(outDirs, say);
   writeFileSync(a.out, writePoseSequence(withPelvis(seq, person, tilt, a.mode)));
   say(`  wrote ${a.out} (pelvisSource "${a.mode}", rig-pose-sequence/1.1)`);
