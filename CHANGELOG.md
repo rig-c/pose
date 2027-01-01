@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.8.0](https://github.com/rig-c/pose/compare/v1.7.0...v1.8.0) (2027-01-02)
+
+### Features
+
+* ship `docs/REFERENCE.md` in the published package and check shipped doc links ([#512](https://github.com/rig-c/pose/pull/512)) ([0993bc8](https://github.com/rig-c/pose/commit/0993bc8))
+
+### Bug Fixes
+
+* harden CLI flag, alias, and path checks (reject repeated switches, third alias spellings, blank numeric flags, and outputs aliasing `--coco`, while keeping empty `--depth-shade` on its `[0, 1]` range check) and encode rounded pelvis half turns at `+180` so written sequences reread cleanly ([#606](https://github.com/rig-c/pose/pull/606))
+* preserve stepped idle cuts, bound pelvis garment scans, prevent 32-bit clean-filter wrap, keep switch set and chain keys distinct, and guard leg, compare, cloth-fit, and run-input readings with collected multi-side refusals ([#605](https://github.com/rig-c/pose/pull/605))
+* stabilize arithmetic and refuse non-finite, overflow, sparse, inherited, prototype-key, and degenerate inputs across legs, pelvis, face, cloth, switch, stance, placement, contacts, drift, reduction, map resolution, depth, and world readers ([#527](https://github.com/rig-c/pose/pull/527), [#535](https://github.com/rig-c/pose/pull/535), [#537](https://github.com/rig-c/pose/pull/537), [#541](https://github.com/rig-c/pose/pull/541), [#549](https://github.com/rig-c/pose/pull/549), [#551](https://github.com/rig-c/pose/pull/551), [#563](https://github.com/rig-c/pose/pull/563), [#576](https://github.com/rig-c/pose/pull/576), [#581](https://github.com/rig-c/pose/pull/581), [#584](https://github.com/rig-c/pose/pull/584), [#587](https://github.com/rig-c/pose/pull/587), [#590](https://github.com/rig-c/pose/pull/590), [#593](https://github.com/rig-c/pose/pull/593), [#594](https://github.com/rig-c/pose/pull/594), [#595](https://github.com/rig-c/pose/pull/595), [#596](https://github.com/rig-c/pose/pull/596), [#598](https://github.com/rig-c/pose/pull/598), [#600](https://github.com/rig-c/pose/pull/600), [#601](https://github.com/rig-c/pose/pull/601), [#602](https://github.com/rig-c/pose/pull/602))
+
+### Performance & Refactoring
+
+* optimize figure window sliding, overlapping moment sweeps, and leg/cloth/switch solvers with byte-identical output, and avoid per-bone tuple allocations during cloth fitting ([#525](https://github.com/rig-c/pose/pull/525), [#531](https://github.com/rig-c/pose/pull/531), [#574](https://github.com/rig-c/pose/pull/574), [#606](https://github.com/rig-c/pose/pull/606))
+* decompose retarget, run, clean, compare, cloth, legs, switch, pelvis, face, posture, draw-order, layout, and test suites into focused acyclic modules with expanded boundary controls
+* move toolchain to TypeScript 7 and `bun lint` (removing ESLint), cut releases by tag push with `dry_run` dispatch and tree-verdict reuse across four test shards, and link the getting-started guide from README ([#498](https://github.com/rig-c/pose/pull/498), [#501](https://github.com/rig-c/pose/pull/501), [#502](https://github.com/rig-c/pose/pull/502), [#503](https://github.com/rig-c/pose/pull/503), [#505](https://github.com/rig-c/pose/pull/505), [#514](https://github.com/rig-c/pose/pull/514), [#516](https://github.com/rig-c/pose/pull/516))
+
 ## [1.7.0](https://github.com/rig-c/pose/compare/v1.6.3...v1.7.0) (2026-11-01)
 
 
