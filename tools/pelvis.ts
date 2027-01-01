@@ -41,6 +41,7 @@ import { personTrack, readPoseSequence, TRAVEL_IN_PLACE } from '../src/pose.ts';
 import { pointOn } from '../src/retarget.ts';
 import { poseFrames } from '../src/verify.ts';
 import { measureBands, median } from './pelvis-bands.ts';
+import { cameraScales } from './pelvis-camera.ts';
 import { checkFeetSpans, minScoreOf, readMeasurementInput, windowsOf } from './measurement-inputs.ts';
 
 type Pt = [number, number];
@@ -99,35 +100,7 @@ const readCameraScale = (file: string): number[] => {
     process.stderr.write(`pelvis.ts: ${file} is not valid JSON (${(e as Error).message})\n`);
     process.exit(2);
   }
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
-    process.stderr.write(`pelvis.ts: ${file} must be a JSON object\n`);
-    process.exit(2);
-  }
-  const obj = raw as Record<string, unknown>;
-  if (obj.spec !== 'rig-pose-camera/1') {
-    process.stderr.write(`pelvis.ts: ${file} "spec" is ${JSON.stringify(obj.spec)}; expected "rig-pose-camera/1"\n`);
-    process.exit(2);
-  }
-  if (!Array.isArray(obj.frames) || obj.frames.length !== n) {
-    process.stderr.write(`pelvis.ts: ${file} "frames" has length ${Array.isArray(obj.frames) ? obj.frames.length : typeof obj.frames}; expected ${n} (matching ${posePath})\n`);
-    process.exit(2);
-  }
-  return obj.frames.map((entry: unknown, i: number) => {
-    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
-      process.stderr.write(`pelvis.ts: ${file} "frames"[${i}] is not an object\n`);
-      process.exit(2);
-    }
-    const f = entry as Record<string, unknown>;
-    if (f.frame !== i) {
-      process.stderr.write(`pelvis.ts: ${file} "frames"[${i}].frame is ${JSON.stringify(f.frame)}; expected ${i}\n`);
-      process.exit(2);
-    }
-    if (typeof f.s !== 'number' || !Number.isFinite(f.s) || !(f.s > 0)) {
-      process.stderr.write(`pelvis.ts: ${file} "frames"[${i}].s is ${JSON.stringify(f.s)}; expected a finite number > 0\n`);
-      process.exit(2);
-    }
-    return f.s;
-  });
+  return readMeasurementInput('pelvis.ts', () => cameraScales(raw, file, n, posePath));
 };
 const camS: number[] | null = cameraPath !== null ? readCameraScale(cameraPath) : null;
 

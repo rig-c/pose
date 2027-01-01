@@ -104,7 +104,7 @@ export function selectAlternates(
           flag[i] = true;
         }
         const held = runsOf(flag, 0);
-        if (held.length > 0) (s.endOnHeld ??= {})[b] = held;
+        if (held.length > 0) (s.endOnHeld ??= Object.create(null) as Record<string, typeof held>)[b] = held;
       }
     }
   }
