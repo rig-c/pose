@@ -9,58 +9,24 @@
  * aim each bone reached and the aim the pose asked for is the verdict.
  */
 import { poseRawAnimation, poseRawSetup, type CompiledDocument, type RawBone } from '@rig-c/core/core';
-import { aimAngle, pointAt, type JointMap } from './map.ts';
-import { type Retarget, wrap } from './retarget.ts';
+import { pointAt, type JointMap } from './map.ts';
+import type { Retarget } from './retarget.ts';
+import { type Landing, ORIGIN_TOLERANCE, SCALE_TOLERANCE, landingRows, refuseLanding } from './verify-landing.ts';
+
+export { type Landing, ANGLE_TOLERANCE, ORIGIN_TOLERANCE, SCALE_TOLERANCE, FOOT_TOLERANCE_PER_UNIT } from './verify-landing.ts';
 
 export { type Shear, measureShear, type FeetReading, measureFeet, type JitterRow, measureJitter, jitterLine } from './verify-motion.ts';
 export { type Range, type BounceMetric, type BounceSpan, POSTURE_DETREND_HALF_WINDOW } from './verify-stats.ts';
 export { type Posture, measurePosture, postureLines } from './verify-posture.ts';
 
-export interface Landing {
-  bone: string;
-  /** The largest |reached − asked| over the frames: degrees (an aim), world units (an origin, an ankle), or a fraction of the setup length (a scale). */
-  worst: number;
-  frame: number;
-  /** `scale`: the bone's world x axis against its setup length times the leg scale asked (#47); `foot`: the ankle (the leg's last bone's tip) against where the keys put it. */
-  kind: 'angle' | 'origin' | 'scale' | 'foot';
-  /** The tolerance it is held to. */
-  tolerance: number;
-  /**
-   * A `foot` split by `--reduce-keep-planted` (#251): `support`, the frames its side supports
-   * (each support span kept dense); `off-support`, the rest. Absent: every frame, one row.
-   */
-  on?: 'support' | 'off-support';
-}
-
-/**
- * Tolerances, from what the writer does to a value: a rotate key is rounded to
- * 0.001° and a chain accumulates one rounding per link, rig-c stores numbers as
- * float32 (≈ 1e-5° at these magnitudes), and a key time is stored float32
- * rounded down; 0.01° and 0.01 world units sit an order above that sum for
- * chains up to ten links.
- */
-export const ANGLE_TOLERANCE = 0.01;
-export const ORIGIN_TOLERANCE = 0.01;
-/**
- * A scale key is rounded to 1e-6 and a bone under a scaled bone takes its
- * parent's rounding too; rig-c stores float32 (≈ 6e-8 relative). 1e-4 sits
- * two orders above that.
- */
-export const SCALE_TOLERANCE = 1e-4;
-/**
- * An ankle sits at the end of a lever as long as the leg: each keyed rotation
- * on the way (the hip, the thigh, the shin; rounded to 0.001°, ±8.7e-6 rad)
- * moves it by up to 8.7e-6 × its setup distance from the hip's origin, so three
- * move it ≤ 2.6e-5 × that. The tolerance is the origin's plus 1e-4 × that
- * distance, about four times the sum (0.06 units on a 520-unit leg).
- */
-export const FOOT_TOLERANCE_PER_UNIT = 1e-4;
-
 function checkTimes(times: readonly number[], animation: string): void {
-  if (!times.length) throw new Error(`POSE_LANDS: "${animation}" has no frames`);
+  if (!times.length) refuseLanding(`"${animation}" has no frames`);
   for (const [i, t] of times.entries()) {
-    if (!Number.isFinite(t) || (i > 0 && t <= times[i - 1]!)) {
-      throw new Error(`POSE_LANDS: "${animation}" frame ${i} time is ${t}, expected finite, strictly increasing times`);
+    if (!Object.hasOwn(times, i) || !Number.isFinite(t) || (i > 0 && t <= times[i - 1]!)) {
+      refuseLanding(`"${animation}" frame ${i} time is ${t}, expected finite, strictly increasing times`);
+    }
+    if (i > 0 && !Number.isFinite(t - times[i - 1]!)) {
+      refuseLanding(`"${animation}" frame ${i} step from ${times[i - 1]} to ${t} overflows, expected a finite interval`);
     }
   }
 }
@@ -76,9 +42,10 @@ export function poseFrames(doc: CompiledDocument, animation: string, times: read
 
 export function measureLanding(doc: CompiledDocument, animation: string, map: JointMap, r: Retarget, posed = poseFrames(doc, animation, r.times), support?: Record<'r' | 'l', ReadonlySet<number>>): Landing[] {
   checkTimes(r.times, animation);
-  if (posed.length !== r.times.length) throw new Error(`POSE_LANDS: "${animation}" has ${posed.length} poses for ${r.times.length} frames, expected one per frame and at least one frame`);
-  const out: Landing[] = [];
-  const lengths = new Map(doc.bones.map((b) => [b.name, b.length ?? 0]));
+  if (posed.length !== r.times.length) refuseLanding(`"${animation}" has ${posed.length} poses for ${r.times.length} frames, expected one per frame and at least one frame`);
+  for (let i = 0; i < posed.length; i++) {
+    if (!Object.hasOwn(posed, i) || posed[i] === undefined) refuseLanding(`"${animation}" frame ${i} has no pose, expected one per frame`);
+  }
   const faceBones = new Set([r.face?.yaw?.bone, r.face?.pitch?.bone, r.body?.yaw?.bone].filter((b): b is string => b !== undefined));
   const faceSliderTracks = new Set([r.face?.yaw?.sliderTrack, r.face?.pitch?.sliderTrack, r.body?.yaw?.sliderTrack].filter((s): s is string => s !== undefined));
   const isFaceSlider = (c: CompiledDocument['constraints'][number]): boolean =>
@@ -108,104 +75,7 @@ export function measureLanding(doc: CompiledDocument, animation: string, map: Jo
         r.times,
       )
     : posed;
-  function targetOf(bone: string) {
-    const track = r.targets.get(bone);
-    if (track?.length !== r.times.length) throw new Error(`POSE_LANDS: "${bone}" has ${track?.length ?? 0} targets for ${r.times.length} frames`);
-    return track;
-  }
-  for (const c of map.chains) {
-    c.bones.forEach((b, k) => {
-      const aim = c.aim[k]!;
-      const asked = targetOf(b);
-      let worst = -1;
-      let frame = 0;
-      chainPosed.forEach((bones, i) => {
-        const reached = aimAngle(bones, lengths, b, aim);
-        const e = Math.abs(wrap(reached - asked[i]!));
-        if (!Number.isFinite(e) || e > worst) {
-          worst = Number.isFinite(e) ? e : Infinity;
-          frame = i;
-        }
-      });
-      out.push({ bone: b, worst, frame, kind: 'angle', tolerance: ANGLE_TOLERANCE });
-    });
-  }
-  if (r.face !== null) {
-    for (const axis of ['yaw', 'pitch'] as const) {
-      const ax = r.face[axis];
-      if (ax === undefined || ax.sliderTrack !== undefined) continue;
-      const asked = targetOf(ax.bone);
-      let worst = -1;
-      let frame = 0;
-      posed.forEach((bones, i) => {
-        const reached = aimAngle(bones, lengths, ax.bone, 'x');
-        const e = Math.abs(wrap(reached - asked[i]!));
-        if (!Number.isFinite(e) || e > worst) {
-          worst = Number.isFinite(e) ? e : Infinity;
-          frame = i;
-        }
-      });
-      out.push({ bone: ax.bone, worst, frame, kind: 'angle', tolerance: ANGLE_TOLERANCE });
-    }
-  }
-  const setup = new Map(poseRawSetup(doc).bones.map((b) => [b.name, b]));
-  for (const [b, asked] of r.scales) {
-    const s0 = setup.get(b)!;
-    const len0 = Math.hypot(s0.a, s0.c);
-    let worst = -1;
-    let frame = 0;
-    posed.forEach((bones, i) => {
-      const o = bones.get(b)!;
-      const e = Math.abs(Math.hypot(o.a, o.c) / len0 - asked[i]!);
-      if (!Number.isFinite(e) || e > worst) {
-        worst = Number.isFinite(e) ? e : Infinity;
-        frame = i;
-      }
-    });
-    out.push({ bone: b, worst, frame, kind: 'scale', tolerance: SCALE_TOLERANCE });
-  }
-  if (r.origin !== null) {
-    let worst = -1;
-    let frame = 0;
-    posed.forEach((bones, i) => {
-      const o = bones.get(r.origin!.bone)!;
-      const [x, y] = r.origin!.at[i]!;
-      const e = Math.hypot(o.worldX - x, o.worldY - y);
-      if (!Number.isFinite(e) || e > worst) {
-        worst = Number.isFinite(e) ? e : Infinity;
-        frame = i;
-      }
-    });
-    out.push({ bone: r.origin.bone, worst, frame, kind: 'origin', tolerance: ORIGIN_TOLERANCE });
-  }
-  if (r.ankles !== null) {
-    const top = r.origin?.bone;
-    for (const side of ['r', 'l'] as const) {
-      const bone = r.ankles.bones[side];
-      const s0 = setup.get(bone)!;
-      const tip0: [number, number] = [s0.worldX + s0.a * (lengths.get(bone) ?? 0), s0.worldY + s0.c * (lengths.get(bone) ?? 0)];
-      const h0 = top === undefined ? null : setup.get(top)!;
-      const lever = h0 === null ? Math.hypot(tip0[0], tip0[1]) : Math.hypot(tip0[0] - h0.worldX, tip0[1] - h0.worldY);
-      const tolerance = ORIGIN_TOLERANCE + FOOT_TOLERANCE_PER_UNIT * lever;
-      const rows = support === undefined ? [{ on: undefined, worst: -1, frame: 0, n: 0 }] : (['support', 'off-support'] as const).map((on) => ({ on, worst: -1, frame: 0, n: 0 }));
-      posed.forEach((bones, i) => {
-        const got = pointAt(bones, lengths, `${bone}:tip`)!;
-        const want = r.ankles!.at[side][i]!;
-        const e = Math.hypot(got[0] - want[0], got[1] - want[1]);
-        const row = support === undefined ? rows[0]! : rows[support[side].has(i) ? 0 : 1]!;
-        row.n++;
-        if (!Number.isFinite(e) || e > row.worst) {
-          row.worst = Number.isFinite(e) ? e : Infinity;
-          row.frame = i;
-        }
-      });
-      for (const x of rows) {
-        if (x.n === 0) continue;
-        out.push({ bone: `${bone}:tip`, worst: x.worst, frame: x.frame, kind: 'foot', tolerance, ...(x.on === undefined ? {} : { on: x.on }) });
-      }
-    }
-  }
-  return out;
+  return landingRows(doc, map, r, posed, chainPosed, support);
 }
 
 export function landed(l: Landing): boolean {
@@ -214,9 +84,9 @@ export function landed(l: Landing): boolean {
 
 /** #408: independent final poser comparison, including both supplied shoulder rig points. */
 export function measureShoulderLanding(doc: CompiledDocument, animation: string, times: readonly number[], expected: readonly { point: string; at: readonly [number, number][] }[]): { bone: string; frame: number; t: number; worst: number; tolerance: number } {
-  if (!expected.length) throw new Error(`POSE_LANDS: "${animation}" needs at least one shoulder track`);
+  if (!expected.length) refuseLanding(`"${animation}" needs at least one shoulder track`);
   for (const row of expected) {
-    if (row.at.length !== times.length) throw new Error(`POSE_LANDS: "${row.point}" has ${row.at.length} targets for ${times.length} frames`);
+    if (row.at.length !== times.length) refuseLanding(`"${row.point}" has ${row.at.length} targets for ${times.length} frames`);
   }
   const posed = poseFrames(doc, animation, times), lengths = new Map(doc.bones.map(b => [b.name, b.length ?? 0]));
   let out = { bone: expected[0]!.point, frame: 0, t: times[0]!, worst: 0, tolerance: ORIGIN_TOLERANCE };

@@ -1,9 +1,11 @@
 import { type RawBone } from '@rig-c/core/core';
 import { type Body18 } from './joints.ts';
-import { aimAngle, partBone, pointAt, pointParts, type JointMap } from './map.ts';
+import { partBone, pointAt, pointParts, type JointMap } from './map.ts';
 import { type HipsInferred, type Joint, type PelvisFit, type Run } from './pose.ts';
-import { type Retarget, pictureAngle, pointOn, wrap } from './retarget.ts';
+import { type Retarget, wrap } from './retarget.ts';
 import { type Range, type BounceSpan, rangeOf, medianOf } from './verify-stats.ts';
+import { measuredAim } from './verify-aim.ts';
+import { postureReference } from './verify-posture-reference.ts';
 import { measureBounce } from './verify-bounce.ts';
 
 export { postureLines } from './verify-posture-lines.ts';
@@ -17,8 +19,8 @@ export interface Posture {
   frames: { tilt: number; sway: number; of: number };
   /**
    * Hip-line tilt, Spine degrees (r_hip → l_hip; the rig: the pelvis chain's
-   * aim). Null when every frame with both hips good has an `inferred` hip
-   * (#63): the tilt is not read, and `tiltWhy` says why.
+   * aim). Null when no tilt can be read, including when every frame with
+   * both hips good has an `inferred` hip (#63). `tiltWhy` says why.
    */
   tilt: { reference: Range; rig: Range; ratio: number } | null;
   /** Present only when `tilt` is null: why it was not read. */
@@ -116,65 +118,25 @@ const unwrapped = (xs: number[]): number[] => xs.map((x) => xs[0]! + wrap(x - xs
 export function measurePosture(posed: Array<Map<string, RawBone>>, lengths: ReadonlyMap<string, number>, map: JointMap, r: Retarget, frames: ReadonlyArray<Partial<Record<Body18, Joint>>>, minScore: number, inferredSource = 'source not stated', measured: Extract<HipsInferred, { by: 'measured' }> | null = null, track: { source: string; tilt: ReadonlyArray<number | null> } | null = null): Posture | null {
   const pelvis = map.chains.find((c) => c.joints.length === 2 && c.joints[0] === 'r_hip' && c.joints[1] === 'l_hip');
   if (pelvis === undefined || map.translate === null || r.origin === null || r.scale === null) return null;
-  const s = r.scale.factor;
-  const at = (i: number, j: Body18): [number, number] | null => {
-    const v = pointOn(frames[i]!, j, minScore);
-    return typeof v === 'string' ? null : v;
-  };
-  const refTilt: number[] = [];
-  const refSway: number[] = [];
-  const refSw: number[] = [];
-  let inferred = 0;
-  const inClass = (rs: Run[], i: number) => rs.some(([a, b]) => a <= i && i <= b);
-  const counts = { read: 0, interpolated: 0, held: 0, scaled: 0, unmeasured: 0 };
-  // rig-c/pose#295: the track the retarget keyed the pelvis bone from (its PELVIS line names it), null otherwise.
-  const keyed = track !== null && r.pelvis !== null && r.pelvis.source !== 'hip line' && r.pelvis.bone === pelvis.bones[0] && track.tilt.length === frames.length ? track : null;
-  const declined: Run[] = [];
-  let onTrack = 0;
-  frames.forEach((f, i) => {
-    const tv = keyed === null ? null : (keyed.tilt[i] ?? null);
-    if (tv !== null) {
-      onTrack++;
-      refTilt.push(tv);
-    } else if (keyed !== null) {
-      const last = declined[declined.length - 1];
-      if (last !== undefined && last[1] === i - 1) last[1] = i;
-      else declined.push([i, i]);
-    }
-    const rh = at(i, 'r_hip');
-    const lh = at(i, 'l_hip');
-    if (rh === null || lh === null) return;
-    if (tv === null) readHipLine(f, i, rh, lh);
-    const rs = at(i, 'r_shoulder');
-    const ls = at(i, 'l_shoulder');
-    if (rs === null || ls === null) return;
-    refSway.push(((rh[0] + lh[0]) / 2 - (rs[0] + ls[0]) / 2) * s);
-    refSw.push(Math.hypot(ls[0] - rs[0], ls[1] - rs[1]) * s);
-  });
-  function readHipLine(f: Partial<Record<Body18, Joint>>, i: number, rh: [number, number], lh: [number, number]): void {
-    const isInferred = f.r_hip?.state === 'inferred' || f.l_hip?.state === 'inferred';
-    const cls = measured === null ? undefined : (['read', 'interpolated', 'held'] as const).find((c) => inClass(measured[c], i));
-    const isScaled = measured !== null && measured.scaled !== undefined && inClass(measured.scaled, i);
-    const isUnmeasured = measured !== null && measured.unmeasured !== undefined && inClass(measured.unmeasured, i);
-    if (isInferred && cls !== undefined) {
-      counts[cls]++;
-      refTilt.push(pictureAngle(rh, lh));
-    } else if (isInferred && isScaled) {
-      counts.scaled++;
-      refTilt.push(pictureAngle(rh, lh));
-    } else if (isInferred && isUnmeasured) {
-      counts.unmeasured++;
-    } else if (isInferred) inferred++;
-    else refTilt.push(pictureAngle(rh, lh));
-  }
+  const keyed = track !== null && r.pelvis !== null && r.pelvis.source !== 'hip line' && r.pelvis.bone === pelvis.bones[0] ? track : null;
+  const { at, refTilt, refSway, refSw, counts, inferred, onTrack, declined, invalidTilt } =
+    postureReference(frames, minScore, r.scale.factor, measured, keyed);
   const bone = pelvis.bones[0]!;
   const aim = pelvis.aim[0]!;
   let tilt: Posture['tilt'] = null;
-  const why = `hips inferred (${inferredSource})`;
-  if ((inferred === 0 && counts.unmeasured === 0) || refTilt.length > 0) {
-    const rigTilt = posed.map((b) => aimAngle(b, lengths, bone, aim));
-    tilt = { reference: rangeOf(unwrapped(refTilt)), rig: rangeOf(unwrapped(rigTilt)), ratio: 0 };
-    tilt.ratio = tilt.rig.range / tilt.reference.range;
+  let why = invalidTilt ?? (inferred > 0 || counts.unmeasured > 0
+    ? `hips inferred (${inferredSource})`
+    : 'no frame with both hips good and a defined direction');
+  if (refTilt.length > 0 && invalidTilt === undefined) {
+    const rigTilt = posed.map((b) => measuredAim(b, lengths, bone, aim));
+    const bad = rigTilt.findIndex((v) => !Number.isFinite(v));
+    if (bad >= 0) why = `bone "${bone}" frame ${bad} has no finite aim`;
+    else if (!rigTilt.length) why = `bone "${bone}" has no posed frames`;
+    else {
+      const reference = rangeOf(unwrapped(refTilt));
+      const rig = rangeOf(unwrapped(rigTilt));
+      tilt = { reference, rig, ratio: rig.range / reference.range };
+    }
   }
 
   // The rig's mid-shoulder: the point a reach aims at, else the midpoint of the arms' first bones.
