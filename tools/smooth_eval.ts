@@ -88,6 +88,14 @@ const seq = readPoseSequence(readFileSync(posePath, 'utf8'), posePath);
 const track = personTrack(seq, undefined, posePath);
 const times = seq.frames.map((f) => f.t);
 const n = times.length;
+readMeasurementInput('smooth_eval.ts', () => {
+  for (let i = 1; i < n; i++) {
+    const step = times[i]! - times[i - 1]!;
+    if (!Number.isFinite(step) || !Number.isFinite(1 / step)) {
+      throw new Error(`One Euro frame ${i} time step is ${step}, expected a finite step with a finite reciprocal`);
+    }
+  }
+});
 const check = selfCheck(n);
 process.stdout.write(`band-power check (${n} frames):\n${check.lines.map((l) => `  ${l}`).join('\n')}\n`);
 if (!check.ok) {
