@@ -6,21 +6,19 @@
  * clipping, so motion changes at the extremes survive).
  */
 import type { BodyMap, FaceAxis, FaceMap, YawSet } from './map.ts';
-import { Refusal } from './problems.ts';
-import { type BodyReading, type FaceAxisReading, type FaceReading, type YawSetSwitch } from './face-model.ts';
-import { corrOf, median, r3, spanOf } from './face-stats.ts';
-import { projectFace, projectBody, type Pt } from './face-projections.ts';
+import type { BodyReading, FaceAxisReading, FaceReading, YawSetSwitch } from './face-model.ts';
+import { median } from './face-stats.ts';
+import type { Pt } from './face-projections.ts';
 import { axisReading, roundReading } from './face-axis.ts';
+import { axisExtrema, axisRefusal, projectBodyInputs, projectFaceInputs } from './face-inputs.ts';
+import { bodyReadings, checkMappedAxis, couplePitch, faceReadings, keepBasePitch } from './face-report-readings.ts';
+import { checkYawDeclarations, yawSpanSeconds } from './face-yaw-timing.ts';
 import { bodyTurnSpans, standingWidth, yawSetSpans } from './face-yaw-spans.ts';
 
 export { BODY_TURN_DEG, type BodyReading, type FaceAxisReading, type FaceReading, type FaceSpan, type YawSetSwitch } from './face-model.ts';
 export { bodyLine, faceLine } from './face-lines.ts';
 
 const DEG = 180 / Math.PI;
-
-function axisRefusal(text: string): Refusal {
-  return new Refusal([{ code: 'FACE_AXIS', text }]);
-}
 
 /**
  * Fraction of each side's limit below which `mapFaceAxis` is 1:1 identity
@@ -79,7 +77,7 @@ export function readFaceAngles(
   lEar: readonly Pt[] | null,
 ): { ears: boolean; yaw: number[]; pitch: number[] } {
   const n = nose.length;
-  const { ears, des, xne, xna, xea, yne, yna } = projectFace(nose, rEye, lEye, rEar, lEar);
+  const { ears, des, xne, xna, xea, yne, yna } = projectFaceInputs(nose, rEye, lEye, rEar, lEar);
 
   const de0 = n > 0 ? median(des) : 0;
   const yne0 = median(yne);
@@ -127,21 +125,15 @@ function mapKneeSide(u: number, limit: number, peak: number): number {
  * compressed linearly into `[k, L]`.
  */
 export function mapFaceAxis(raw: readonly number[], axis: FaceAxis): FaceAxisReading {
-  if (raw.length === 0) throw axisRefusal(`bone "${axis.bone}" has no readings, expected at least one frame`);
-  const limits = axis.range;
-  let rawMin = Infinity;
-  let rawMax = -Infinity;
-  for (const [i, x] of raw.entries()) {
-    if (!Number.isFinite(x)) throw axisRefusal(`bone "${axis.bone}" frame ${i} angle is ${x}, expected finite degrees`);
-    if (x < rawMin) rawMin = x;
-    if (x > rawMax) rawMax = x;
-  }
+  const { limits, rawMin, rawMax } = axisExtrema(raw, axis);
   const limNeg = -limits[0];
   const limPos = limits[1];
   const peakNeg = -rawMin;
   const peakPos = rawMax;
   const degs = raw.map((x) => (x < 0 ? -mapKneeSide(-x, limNeg, peakNeg) : mapKneeSide(x, limPos, peakPos)));
-  return axisReading(axis, raw, degs, rawMin, rawMax, FACE_KNEE);
+  const reading = axisReading(axis, raw, degs, rawMin, rawMax, FACE_KNEE);
+  checkMappedAxis(reading);
+  return reading;
 }
 
 export function readFace(
@@ -155,29 +147,18 @@ export function readFace(
   pitchGain = 0,
 ): FaceReading {
   const { ears, yaw, pitch } = readFaceAngles(nose, rEye, lEye, rEar, lEar);
-  const coupledPitch =
-    nodResidual !== undefined && nodResidual !== null && nodResidual.length === pitch.length && pitchGain !== 0
-      ? pitch.map((p, i) => (nodResidual[i]! === 0 ? p : p + pitchGain * nodResidual[i]!))
-      : pitch;
+  if (yaw.length === 0) throw axisRefusal('face has no frames, expected at least one angle reading');
+  const coupledPitch = couplePitch(pitch, nodResidual, pitchGain);
   const basePitch = face.pitch === undefined ? undefined : mapFaceAxis(pitch, face.pitch);
   const mappedPitch =
     face.pitch === undefined
       ? undefined
       : coupledPitch === pitch
         ? basePitch!
-        : (() => {
-            const m = mapFaceAxis(coupledPitch, face.pitch);
-            const keys = m.keys.map((v, i) => (nodResidual![i]! === 0 ? basePitch!.keys[i]! : v));
-            return { ...m, mapped: spanOf(keys), corr: corrOf(m.raw, keys), keys };
-          })();
+        : keepBasePitch(mapFaceAxis(coupledPitch, face.pitch), basePitch!, nodResidual!);
   return {
     ears,
-    read: {
-      yaw: spanOf(yaw),
-      pitch: spanOf(coupledPitch),
-      rawYaw: yaw,
-      rawPitch: coupledPitch,
-    },
+    read: faceReadings(yaw, coupledPitch),
     ...(face.yaw === undefined ? {} : { yaw: mapFaceAxis(yaw, face.yaw) }),
     ...(mappedPitch === undefined ? {} : { pitch: mappedPitch }),
   };
@@ -198,8 +179,8 @@ export function selectYawSets(
 ): YawSetSwitch[] {
   if (declared === undefined || declared.length === 0 || raw.length === 0) return [];
   const n = raw.length;
-  const endOf = (i: number): number => (i + 1 < n ? times[i + 1]! : n > 1 ? 2 * times[i]! - times[i - 1]! : times[i]!);
-  const spanSec = (lo: number, hi: number): number => endOf(hi) - times[lo]!;
+  const spanSec = yawSpanSeconds(raw, times, switchMin);
+  checkYawDeclarations(declared);
 
   return declared.map((decl) => {
     const above = decl.above;
@@ -263,7 +244,7 @@ export function readBodyYaw(
   faceYaw: readonly number[] | null,
 ): { standing: { shoulder: number; hip: number }; yaw: number[] } {
   const n = rShoulder.length;
-  const { hasHips, wSh, wHip, signs, revSh } = projectBody(rShoulder, lShoulder, rHip, lHip, neck, scale, faceYaw);
+  const { hasHips, wSh, wHip, signs, revSh } = projectBodyInputs(rShoulder, lShoulder, rHip, lHip, neck, scale, faceYaw);
 
   const sh0 = standingWidth(wSh);
   const hip0 = standingWidth(wHip);
@@ -303,15 +284,10 @@ export function readBody(
   faceYaw: readonly number[] | null,
 ): BodyReading {
   const { standing, yaw } = readBodyYaw(rShoulder, lShoulder, rHip, lHip, neck, scale, faceYaw);
-  const openN = Math.min(yaw.length, 48);
   const { framesOver45, over45 } = bodyTurnSpans(yaw);
   return {
     standing,
-    read: {
-      yaw: spanOf(yaw),
-      opening: spanOf(yaw.slice(0, openN)),
-      rawYaw: yaw.map(r3),
-    },
+    read: bodyReadings(yaw),
     over45,
     framesOver45,
     ...(body?.yaw === undefined ? {} : { yaw: mapFaceAxis(yaw, body.yaw) }),
