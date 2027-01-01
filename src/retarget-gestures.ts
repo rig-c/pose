@@ -9,6 +9,7 @@ import type { Pt } from './retarget-types.ts';
 import type { WorldPose } from './retarget-world.ts';
 import { isRaised, overflow, RANGE_SLACK } from './switch.ts';
 import { headAnchorSolver } from './retarget-head-anchor.ts';
+import { aimForearm, balanceElbows, headFrame } from './retarget-gestures-symmetric.ts';
 
 /**
  * Reference frame for sets declaring `anchor` (`rig-c/pose#191`): `'head-local'`
@@ -183,30 +184,10 @@ export function gestureSolvers(
     const dL1 = wrap(Math.atan2(WL0[1] - EL0[1], WL0[0] - EL0[0]) * DEG - restOf.get(bL1)!);
     const sr = posedOrigin(bR0, i);
     const sl = posedOrigin(bL0, i);
-    let hc: Pt = [(sr[0] + sl[0]) / 2, (sr[1] + sl[1]) / 2 + 0.85 * Math.hypot(sl[0] - sr[0], sl[1] - sr[1])];
-    let ed = Math.max(1e-3, 0.30 * Math.hypot(sl[0] - sr[0], sl[1] - sr[1]));
-    if (gestureHead !== null) {
-      const ha = posedPoint(gestureHead.points[0], i);
-      const hb = posedPoint(gestureHead.points[1], i);
-      const d = Math.hypot(hb[0] - ha[0], hb[1] - ha[1]);
-      if (d > 1e-6) {
-        hc = [(ha[0] + hb[0]) / 2, (ha[1] + hb[1]) / 2];
-        ed = d;
-      }
-    }
-    let hc0: Pt = [(SR0[0] + SL0[0]) / 2, (SR0[1] + SL0[1]) / 2 + 0.85 * Math.hypot(SL0[0] - SR0[0], SL0[1] - SR0[1])];
-    let ed0 = Math.max(1e-3, 0.30 * Math.hypot(SL0[0] - SR0[0], SL0[1] - SR0[1]));
-    if (gestureHead !== null) {
-      const ha0 = rigPoint(rest, gestureHead.points[0]);
-      const hb0 = rigPoint(rest, gestureHead.points[1]);
-      if (ha0 !== null && hb0 !== null) {
-        const d0 = Math.hypot(hb0[0] - ha0[0], hb0[1] - ha0[1]);
-        if (d0 > 1e-6) {
-          hc0 = [(ha0[0] + hb0[0]) / 2, (ha0[1] + hb0[1]) / 2];
-          ed0 = d0;
-        }
-      }
-    }
+    const { hc, ed } = headFrame(sr, sl,
+      gestureHead && posedPoint(gestureHead.points[0], i), gestureHead && posedPoint(gestureHead.points[1], i));
+    const { hc: hc0, ed: ed0 } = headFrame(SR0, SL0,
+      gestureHead && rigPoint(rest, gestureHead.points[0]), gestureHead && rigPoint(rest, gestureHead.points[1]));
     const above0 = mappedAbove(bR0);
     const chestTurn = above0 === null ? 0 : turn(above0, i);
     const drawnR0 = set.drawn[bR0]!;
@@ -252,26 +233,7 @@ export function gestureSolvers(
         const eyl = SL0[1] + lL0 * Math.sin((al + dL0) / DEG);
         return eyl - eyr;
       };
-      let lo = -45;
-      let hi = 45;
-      let fLo = evalDiff(lo);
-      const fHi = evalDiff(hi);
-      let deg: number;
-      if ((fLo <= 0 && fHi <= 0) || (fLo > 0 && fHi > 0)) {
-        deg = Math.abs(fLo) <= Math.abs(fHi) ? lo : hi;
-      } else {
-        for (let it = 0; it < 36; it++) {
-          const mid = 0.5 * (lo + hi);
-          const fMid = evalDiff(mid);
-          if ((fLo <= 0 && fMid <= 0) || (fLo > 0 && fMid > 0)) {
-            lo = mid;
-            fLo = fMid;
-          } else {
-            hi = mid;
-          }
-        }
-        deg = 0.5 * (lo + hi);
-      }
+      const deg = balanceElbows(evalDiff);
       const dR = deg < 0 ? 0.25 * deg : deg;
       const dL = deg > 0 ? 0.25 * deg : deg;
       aR0_c = drawnR0 + Math.min(Math.max(cOpen + dR, turnR0[0]), turnR0[1]);
@@ -292,40 +254,8 @@ export function gestureSolvers(
       const eyR_c = SR0[1] + lR0 * Math.sin(rR0_c);
       const exL_c = SL0[0] + lL0 * Math.cos(rL0_c);
       const eyL_c = SL0[1] + lL0 * Math.sin(rL0_c);
-      const aimFore0 = (ex: number, ey: number, l1: number, d1: number, drawn1: number, turn1: readonly [number, number], tx: number, ty: number): number => {
-        const want = wrap(Math.atan2(ty - ey, tx - ex) * DEG - d1);
-        const off = Math.min(Math.max(wrap(want - drawn1), turn1[0]), turn1[1]);
-        let a1 = wrap(drawn1 + off);
-        const r1 = (a1 + d1) / DEG;
-        const wx = ex + l1 * Math.cos(r1);
-        const wy = ey + l1 * Math.sin(r1);
-        const xMin = hc0[0] - 0.30 * ed0;
-        const xMax = hc0[0] + 0.30 * ed0;
-        const yMin = hc0[1] + 0.15 * ed0;
-        const yMax = hc0[1] + 0.95 * ed0;
-        if (wx < xMin || wx > xMax || wy < yMin || wy > yMax) {
-          let bestA = a1;
-          let bestErr = Infinity;
-          for (let step = -200; step <= 200; step++) {
-            const candOff = turn1[0] + ((turn1[1] - turn1[0]) * (step + 200)) / 400;
-            const candA = wrap(drawn1 + candOff);
-            const cr = (candA + d1) / DEG;
-            const cwx = ex + l1 * Math.cos(cr);
-            const cwy = ey + l1 * Math.sin(cr);
-            const ox = cwx < xMin ? xMin - cwx : cwx > xMax ? cwx - xMax : 0;
-            const oy = cwy < yMin ? yMin - cwy : cwy > yMax ? cwy - yMax : 0;
-            const err = (ox + oy) * 1000 + Math.hypot(cwx - tx, cwy - ty);
-            if (err < bestErr) {
-              bestErr = err;
-              bestA = candA;
-            }
-          }
-          a1 = bestA;
-        }
-        return a1;
-      };
-      aR1_c = aimFore0(exR_c, eyR_c, lR1, dR1, drawnR1, turnR1, hc0[0] - 0.20 * ed0, hc0[1] + 0.65 * ed0);
-      aL1_c = aimFore0(exL_c, eyL_c, lL1, dL1, drawnL1, turnL1, hc0[0] + 0.20 * ed0, hc0[1] + 0.65 * ed0);
+      aR1_c = aimForearm(exR_c, eyR_c, lR1, dR1, drawnR1, turnR1, hc0, ed0, hc0[0] - 0.20 * ed0, hc0[1] + 0.65 * ed0);
+      aL1_c = aimForearm(exL_c, eyL_c, lL1, dL1, drawnL1, turnL1, hc0, ed0, hc0[0] + 0.20 * ed0, hc0[1] + 0.65 * ed0);
     }
     const carry = 0.35 * chestTurn;
     const aR0 = wrap(aR0_c + carry);

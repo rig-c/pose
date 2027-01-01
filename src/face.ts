@@ -6,14 +6,21 @@
  * clipping, so motion changes at the extremes survive).
  */
 import type { BodyMap, FaceAxis, FaceMap, YawSet } from './map.ts';
-import { BODY_TURN_DEG, type BodyReading, type FaceAxisReading, type FaceReading, type YawSetSwitch } from './face-model.ts';
+import { Refusal } from './problems.ts';
+import { type BodyReading, type FaceAxisReading, type FaceReading, type YawSetSwitch } from './face-model.ts';
 import { corrOf, median, r3, spanOf } from './face-stats.ts';
 import { projectFace, projectBody, type Pt } from './face-projections.ts';
+import { axisReading, roundReading } from './face-axis.ts';
+import { bodyTurnSpans, standingWidth, yawSetSpans } from './face-yaw-spans.ts';
 
 export { BODY_TURN_DEG, type BodyReading, type FaceAxisReading, type FaceReading, type FaceSpan, type YawSetSwitch } from './face-model.ts';
 export { bodyLine, faceLine } from './face-lines.ts';
 
 const DEG = 180 / Math.PI;
+
+function axisRefusal(text: string): Refusal {
+  return new Refusal([{ code: 'FACE_AXIS', text }]);
+}
 
 /**
  * Fraction of each side's limit below which `mapFaceAxis` is 1:1 identity
@@ -95,6 +102,10 @@ export function readFaceAngles(
     const tp = ears ? (yne[i]! - yne0 + (yna[i]! - yna0)) / 2 : yne[i]! - yne0;
     yaw.push(w > 0 ? w * (Math.atan(2 * xea[i]!) * DEG) + (1 - w) * rawYaw : rawYaw);
     pitch.push(Math.atan(tp) * DEG);
+    // A sets-only map still reports both angles, even without a mapped axis.
+    if (!Number.isFinite(yaw[i]) || !Number.isFinite(pitch[i])) {
+      throw axisRefusal(`frame ${i} has yaw ${yaw[i]} and pitch ${pitch[i]}, expected finite degrees`);
+    }
   }
   return { ears, yaw, pitch };
 }
@@ -116,12 +127,12 @@ function mapKneeSide(u: number, limit: number, peak: number): number {
  * compressed linearly into `[k, L]`.
  */
 export function mapFaceAxis(raw: readonly number[], axis: FaceAxis): FaceAxisReading {
-  if (raw.length === 0) throw new Error(`FACE_AXIS: bone "${axis.bone}" has no readings, expected at least one frame`);
+  if (raw.length === 0) throw axisRefusal(`bone "${axis.bone}" has no readings, expected at least one frame`);
   const limits = axis.range;
   let rawMin = Infinity;
   let rawMax = -Infinity;
   for (const [i, x] of raw.entries()) {
-    if (!Number.isFinite(x)) throw new Error(`FACE_AXIS: bone "${axis.bone}" frame ${i} angle is ${x}, expected finite degrees`);
+    if (!Number.isFinite(x)) throw axisRefusal(`bone "${axis.bone}" frame ${i} angle is ${x}, expected finite degrees`);
     if (x < rawMin) rawMin = x;
     if (x > rawMax) rawMax = x;
   }
@@ -129,31 +140,8 @@ export function mapFaceAxis(raw: readonly number[], axis: FaceAxis): FaceAxisRea
   const limPos = limits[1];
   const peakNeg = -rawMin;
   const peakPos = rawMax;
-  const kNeg = rawMin < limits[0] && rawMin < -1e-9 ? limits[0] / rawMin : 1;
-  const kPos = rawMax > limits[1] && rawMax > 1e-9 ? limits[1] / rawMax : 1;
   const degs = raw.map((x) => (x < 0 ? -mapKneeSide(-x, limNeg, peakNeg) : mapKneeSide(x, limPos, peakPos)));
-  const win = axis.sliderWindow;
-  const keys =
-    win === undefined
-      ? degs.map(r3)
-      : degs.map((d) => {
-          const span = limits[1] - limits[0];
-          const u = span > 1e-9 ? (d - limits[0]) / span : 0.5;
-          return r3(win[0] + Math.max(0, Math.min(1, u)) * (win[1] - win[0]));
-        });
-  return {
-    bone: axis.bone,
-    ...(axis.slider === undefined ? {} : { slider: axis.slider }),
-    ...(axis.sliderTrack === undefined ? {} : { sliderTrack: axis.sliderTrack }),
-    limits: [limits[0], limits[1]],
-    knee: [r3(FACE_KNEE * limits[0]), r3(FACE_KNEE * limits[1])],
-    read: spanOf(raw),
-    mapped: spanOf(keys),
-    scale: [r3(kNeg), r3(kPos)],
-    corr: corrOf(raw, keys),
-    raw: [...raw],
-    keys,
-  };
+  return axisReading(axis, raw, degs, rawMin, rawMax, FACE_KNEE);
 }
 
 export function readFace(
@@ -215,7 +203,7 @@ export function selectYawSets(
 
   return declared.map((decl) => {
     const above = decl.above;
-    const leave = r3(above - SET_HYSTERESIS_DEG);
+    const leave = roundReading(above - SET_HYSTERESIS_DEG);
     const active = new Array<boolean>(n).fill(false);
     let inSet = false;
     let i = 0;
@@ -248,31 +236,7 @@ export function selectYawSets(
         }
       }
     }
-    // #162: bridge any remaining gap between two spans of the same set shorter than switchMin.
-    for (let k = 0; k < n;) {
-      if (active[k]) {
-        k++;
-        continue;
-      }
-      let j = k;
-      while (j + 1 < n && !active[j + 1]) j++;
-      if (k > 0 && j + 1 < n && active[k - 1] && active[j + 1] && spanSec(k, j) < switchMin - 1e-9) {
-        for (let m = k; m <= j; m++) active[m] = true;
-      }
-      k = j + 1;
-    }
-    const spans: Array<[number, number]> = [];
-    for (let k = 0; k < n; k++) {
-      if (!active[k]) continue;
-      const last = spans[spans.length - 1];
-      if (last !== undefined && last[1] === k - 1) last[1] = k;
-      else spans.push([k, k]);
-    }
-    let swaps = 0;
-    for (const [lo, hi] of spans) {
-      swaps++;
-      if (hi < n - 1) swaps++;
-    }
+    const { spans, swaps } = yawSetSpans(active, spanSec, switchMin);
     return { set: decl.set, above, leave, spans, swaps, hidesKeyed: [] };
   });
 }
@@ -301,12 +265,13 @@ export function readBodyYaw(
   const n = rShoulder.length;
   const { hasHips, wSh, wHip, signs, revSh } = projectBody(rShoulder, lShoulder, rHip, lHip, neck, scale, faceYaw);
 
-  const openN = Math.min(n, 48);
-  const sh0 = Math.max(1e-6, Math.min(median(wSh.slice(0, openN)), median(wSh)));
-  const hip0 = Math.max(1e-6, Math.min(median(wHip.slice(0, openN)), median(wHip)));
+  const sh0 = standingWidth(wSh);
+  const hip0 = standingWidth(wHip);
 
   const yaw: number[] = [];
   for (let i = 0; i < n; i++) {
+    if (!Number.isFinite(wSh[i])) throw axisRefusal(`body frame ${i} shoulder width is ${wSh[i]}, expected finite pixels`);
+    if (!Number.isFinite(wHip[i])) throw axisRefusal(`body frame ${i} hip width is ${wHip[i]}, expected finite pixels`);
     if (revSh[i]) {
       yaw.push(signs[i]! * 90);
       continue;
@@ -322,7 +287,7 @@ export function readBodyYaw(
   }
 
   return {
-    standing: { shoulder: r3(sh0), hip: r3(hasHips ? hip0 : 0) },
+    standing: { shoulder: roundReading(sh0), hip: roundReading(hasHips ? hip0 : 0) },
     yaw,
   };
 }
@@ -339,16 +304,7 @@ export function readBody(
 ): BodyReading {
   const { standing, yaw } = readBodyYaw(rShoulder, lShoulder, rHip, lHip, neck, scale, faceYaw);
   const openN = Math.min(yaw.length, 48);
-  const framesOver45: number[] = [];
-  const over45: Array<[number, number]> = [];
-  for (let i = 0; i < yaw.length; i++) {
-    if (Math.abs(yaw[i]!) >= BODY_TURN_DEG) {
-      framesOver45.push(i);
-      const last = over45[over45.length - 1];
-      if (last !== undefined && last[1] === i - 1) last[1] = i;
-      else over45.push([i, i]);
-    }
-  }
+  const { framesOver45, over45 } = bodyTurnSpans(yaw);
   return {
     standing,
     read: {

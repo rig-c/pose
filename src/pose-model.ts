@@ -1,4 +1,11 @@
 import { type Body18 } from './joints.ts';
+import type { HipsInferred } from './pose-model-hips.ts';
+import type { CleanHold, CleanSeam, CleanUnheld, HoldParams } from './pose-model-holds.ts';
+
+export { type Run, type PelvisFit, type HipsInferred, copyHipsInferred, measuredFrames } from './pose-model-hips.ts';
+export {
+  type HoldParams, type CleanHold, type CleanSeam, type CleanUnheld, holdParamsOf, copyHold, copyUnheld,
+} from './pose-model-holds.ts';
 
 export const POSE_SPEC = 'rig-pose-sequence/1';
 
@@ -132,119 +139,6 @@ export interface CleanSpike {
   joint: Body18;
 }
 
-/**
- * Who said the hips are `inferred` (#63): `declared` — the person running
- * `rig-pose clean --hips-inferred` said so; `measured` (#86) — a tool read the
- * pelvis line off the picture (`tools/pelvis.py`, after clean) and turned the
- * hip pair to a measured angle on every frame. The exact shape:
- *
- *   { by: "measured", method: string, fit?: { frames, gain, corr },
- *     read: Run[], interpolated: Run[], scaled?: Run[], held: Run[], unmeasured?: Run[],
- *     declined: Array<{ frames: Run, why: string }> }      Run = [first, last]
- *
- * `method` names the reading. Runs are integer frame indices inside the
- * sequence, first ≤ last, increasing and not overlapping within each list.
- * Every frame of the sequence is in exactly one of `read` (the frame's own
- * reading), `interpolated` (a declined frame between two reads close in time,
- * the angle interpolated), `scaled` (#106: a longer declined run taking the
- * detector hip line scaled by `fit.gain`), `held` (the earlier read carried to
- * the end of its run; at the clip's start, the later read) and `unmeasured`
- * (#106: a longer declined run when `fit.corr` < 0.9). `declined` lists, with
- * the reason, exactly the non-read frames. Anything else is refused by name
- * (POSE_CLEANED).
- */
-export type Run = [number, number];
-
-export interface PelvisFit {
-  frames: number;
-  gain: number | null;
-  corr: number | null;
-}
-
-export type HipsInferred =
-  | { by: 'declared' }
-  | {
-      by: 'measured';
-      method: string;
-      fit?: PelvisFit;
-      read: Run[];
-      interpolated: Run[];
-      scaled?: Run[];
-      held: Run[];
-      unmeasured?: Run[];
-      declined: Array<{ frames: Run; why: string }>;
-    };
-
-/** A copy of the record, in the writer's key order. */
-export function copyHipsInferred(h: HipsInferred): HipsInferred {
-  const runs = (rs: Run[]): Run[] => rs.map(([a, b]) => [a, b]);
-  if (h.by === 'declared') return { by: 'declared' };
-  return {
-    by: 'measured',
-    method: h.method,
-    ...(h.fit !== undefined ? { fit: { frames: h.fit.frames, gain: h.fit.gain, corr: h.fit.corr } } : {}),
-    read: runs(h.read),
-    interpolated: runs(h.interpolated),
-    ...(h.scaled !== undefined ? { scaled: runs(h.scaled) } : {}),
-    held: runs(h.held),
-    ...(h.unmeasured !== undefined ? { unmeasured: runs(h.unmeasured) } : {}),
-    declined: h.declined.map((d) => ({ frames: [d.frames[0], d.frames[1]], why: d.why })),
-  };
-}
-
-/** The frames a `measured` record gives an angle on (read, interpolated, scaled, held), as a set; null for any other record or none. */
-export function measuredFrames(h: HipsInferred | undefined): Set<number> | null {
-  if (h === undefined || h.by !== 'measured') return null;
-  const out = new Set<number>();
-  for (const rs of [h.read, h.interpolated, h.scaled ?? [], h.held]) for (const [a, b] of rs) for (let f = a; f <= b; f++) out.add(f);
-  return out;
-}
-
-/** The stillness hold's figures (#91): speed in trunk lengths per frame, reach in trunk lengths, the shortest hold in seconds, the blend in frames. */
-export interface HoldParams {
-  speed: number;
-  reach: number;
-  minSeconds: number;
-  blend: number;
-}
-
-/**
- * One stillness hold of one joint: its frames (inclusive), and the joint's
- * jitter inside them before and after, px/f². `after` is 0 on a hold held at
- * its median throughout; on a hold that carries a seam's cross-fade it is the
- * ramp's own curvature, expected and not noise (the lines print "ramp").
- */
-export interface CleanHold {
-  joint: Body18;
-  frames: [number, number];
-  excursion?: [number, number];
-  jitter: { before: number | null; after: number | null };
-}
-
-/**
- * A run of frames (`frames`, inside a region the holds cover) on which a joint
- * has a position and no hold, with the test it fails there: `speed` (its
- * largest median speed, trunk lengths a frame; null where its speed is not
- * known on some frame), `reach` (its largest distance from its median over the
- * run, trunk lengths), `short` (it passes both and the run lasts under the
- * minimum; the figure is its seconds), or `span` (it passes all three and its
- * spans broke elsewhere; the figure is its reach).
- */
-/** Two holds of one joint meeting (back to back, or a gap of under 6 frames): the second's first frame, the step between their medians in trunk lengths, and the gap in frames (cross-faded). */
-export interface CleanSeam {
-  joint: Body18;
-  frame: number;
-  step: number;
-  gap: number;
-}
-
-export interface CleanUnheld {
-  joint: Body18;
-  frames: [number, number];
-  test: 'speed' | 'reach' | 'short' | 'span';
-  value: number | null;
-}
-
 /** rig-c/pose#288: clean smoothed the sequence's `pelvisTilt` as its own track, over the legs' window (`loop` as the record's). */
 export interface PelvisParams {
   window: number;
@@ -314,9 +208,3 @@ export type Travel = typeof TRAVEL_IN_PLACE;
  * else about it differs.
  */
 export const POSE_SPEC_FRAMES0 = 'rig-c-pose-frames/0';
-
-export const holdParamsOf = (h: HoldParams | 'off'): HoldParams | 'off' => (h === 'off' ? 'off' : { speed: h.speed, reach: h.reach, minSeconds: h.minSeconds, blend: h.blend });
-
-export const copyHold = (h: CleanHold): CleanHold => ({ joint: h.joint, frames: [h.frames[0], h.frames[1]], ...(h.excursion !== undefined ? { excursion: [h.excursion[0], h.excursion[1]] as [number, number] } : {}), jitter: { before: h.jitter.before, after: h.jitter.after } });
-
-export const copyUnheld = (u: CleanUnheld): CleanUnheld => ({ joint: u.joint, frames: [u.frames[0], u.frames[1]], test: u.test, value: u.value });
