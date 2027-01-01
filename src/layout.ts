@@ -71,7 +71,7 @@ import type { DrawOrderOffset, DrawOrderReading } from './draworder.ts';
 import type { JointMap, Rest } from './map.ts';
 import { DEPTH_SEGMENTS, type DepthSegment, type FrameDepth } from './pose.ts';
 import { isObject, parseJson, Problems, refuseUnknownKeys, typeName } from './problems.ts';
-import { keyAtFrame } from './switch.ts';
+import { arrangement, composeGroupKeys, type Resolved } from './layout-offsets.ts';
 import { groupName, LAYOUT_DEPTHS, sameList, stringList, type LayoutBinding } from './layoutmap.ts';
 
 export { groupLines, groupsReport } from './layout-report.ts';
@@ -172,22 +172,6 @@ function adjacencyProblems(p: Problems, layout: Layout, names: readonly string[]
       else seen.set(n, pl);
     }
   }
-}
-
-interface Resolved {
-  group: LayoutGroup;
-  /** Offsets with the group in front of its target, and behind it; empty = the setup order. */
-  front: DrawOrderOffset[];
-  back: DrawOrderOffset[];
-  lo: number;
-  hi: number;
-  /** #431: move only the declared forearm; keep all other slots' relative order. */
-  pelvis?: boolean;
-}
-
-/** The run lo.. with `behind`'s slots first: each moved slot's offset from its setup index. */
-function arrangement(names: readonly string[], lo: number, behind: readonly string[], front: readonly string[]): DrawOrderOffset[] {
-  return [...behind, ...front].flatMap((slot, k) => (lo + k - names.indexOf(slot) === 0 ? [] : [{ slot, offset: lo + k - names.indexOf(slot) }])).sort((x, y) => names.indexOf(x.slot) - names.indexOf(y.slot));
 }
 
 /** The map bone that carries `segment` (the chain naming its two joints in a row), or null. */
@@ -317,13 +301,22 @@ export function keyGroups(legs: DrawOrderReading, resolved: readonly Resolved[],
   const groups: GroupOrder[] = [];
   const perFrame: Array<Array<DrawOrderOffset[]>> = [];
   const states: Array<Array<'front' | 'back' | null>> = [];
+  const problems = new Problems();
   for (const r of resolved) {
     const rest = restLength(track, depth, r.group.depth);
     const tie = rest === null ? null : Math.round(TIE_PER_LENGTH * rest * 100) / 100;
+    if (tie !== null && !Number.isFinite(tie)) {
+      problems.add('POSE_DEPTH', `${groupName(r.group)}: ${r.group.depth} rest length ${rest}px gives a tie threshold of ${tie}px; required a finite threshold`);
+    }
     const z = track.map((j, i) => {
       const d = depth[i]?.[r.group.depth];
       const len = drawnOf(j, r.group.depth);
-      return d === undefined || len === null ? null : Math.round(segmentDepth(d, len) * 100) / 100;
+      if (d === undefined || len === null) return null;
+      const value = Math.round(segmentDepth(d, len) * 100) / 100;
+      if (!Number.isFinite(value)) {
+        problems.add('POSE_DEPTH', `${groupName(r.group)}, frame ${i}: ${r.group.depth} length ${len}px at ratio ${d.ratio} gives depth ${value}px; required a finite depth`);
+      }
+      return value;
     });
     // Preserve adjacent chest semantics; only an explicit pelvis target holds undecided depths (#434).
     const chest = z.map((v): 'front' | 'back' | null => (v === null || tie === null ? null : v > 0 && v >= tie ? 'front' : 'back'));
@@ -342,58 +335,7 @@ export function keyGroups(legs: DrawOrderReading, resolved: readonly Resolved[],
     perFrame.push(state.map((s) => (!r.group.keyed || r.pelvis || s === null ? [] : s === 'front' ? r.front : r.back)));
     groups.push({ ...r.group, tie, front: runsOf(reported.map((s) => s === 'front')), back: runsOf(reported.map((s) => s === 'back')), frames: { front: reported.filter((s) => s === 'front').length, back: reported.filter((s) => s === 'back').length, unread: reported.filter((s) => s === null).length }, depthPx: z });
   }
-  const sorted = [...legs.keys].sort((a, b) => a.frame - b.frame);
-  const legAt = (f: number): DrawOrderOffset[] => [...sorted].reverse().find((k) => k.frame <= f)?.offsets ?? [];
-  const keys: DrawOrderReading['keys'] = [];
-  let last = '[]';
-  for (let f = 0; f < times.length; f++) {
-    let offs = [...legAt(f), ...perFrame.flatMap((g) => g[f] ?? [])].sort((x, y) => names.indexOf(x.slot) - names.indexOf(y.slot));
-    if (resolved.some((r) => r.pelvis && r.group.keyed)) {
-      // Decode the legs' complete statement first, then compose all forearms in one total order.
-      // Only forearms that must cross their target move; all non-forearm slots keep their relative order.
-      const placed: Array<string | undefined> = Array(names.length).fill(undefined);
-      for (const o of offs) placed[names.indexOf(o.slot) + o.offset] = o.slot;
-      const moved = new Set(offs.map((o) => o.slot));
-      const remaining = names.filter((n) => !moved.has(n));
-      let total = placed.map((n) => n ?? remaining.shift()!);
-      const targets = new Map<string, number[]>();
-      resolved.forEach((r, i) => {
-        if (!r.pelvis || !r.group.keyed) return;
-        const id = JSON.stringify(r.group.target);
-        targets.set(id, [...(targets.get(id) ?? []), i]);
-      });
-      for (const indexes of targets.values()) {
-        const target = resolved[indexes[0]!]!.group.target;
-        const before: string[] = [];
-        const after: string[] = [];
-        for (const i of [...indexes].sort((a, b) => names.indexOf(resolved[a]!.group.slots[0]!) - names.indexOf(resolved[b]!.group.slots[0]!))) {
-          const r = resolved[i]!;
-          const state = states[i]![f];
-          const own = r.group.slots.map((n) => total.indexOf(n));
-          const ts = target.map((n) => total.indexOf(n));
-          if (state === 'front' && Math.min(...own) < Math.max(...ts)) after.push(...r.group.slots);
-          if (state === 'back' && Math.max(...own) > Math.min(...ts)) before.push(...r.group.slots);
-        }
-        if (before.length + after.length === 0) continue;
-        const moving = new Set([...before, ...after]);
-        total = total.filter((n) => !moving.has(n));
-        total.splice(Math.min(...target.map((n) => total.indexOf(n))), 0, ...before);
-        total.splice(Math.max(...target.map((n) => total.indexOf(n))) + 1, 0, ...after);
-      }
-      // Re-encode once against setup: one offset per slot, no collisions or out-of-range destinations.
-      offs = names.flatMap((slot, i) => total.indexOf(slot) === i ? [] : [{ slot, offset: total.indexOf(slot) - i }]);
-    }
-    const text = JSON.stringify(offs);
-    if (text === last) continue;
-    last = text;
-    // A leg key on this frame that the groups leave as it is, is written as it is (whatever fields the legs' reading
-    // marks it with); one they change keeps those fields, with the merged offsets.
-    const leg = sorted.find((k) => k.frame === f);
-    if (leg !== undefined && JSON.stringify(leg.offsets ?? []) === text) keys.push(leg);
-    else {
-      const { offsets: _o, ...own } = leg ?? { frame: f, t: keyAtFrame(times, f) };
-      keys.push(offs.length === 0 ? { ...own, frame: f, t: keyAtFrame(times, f) } : { ...own, frame: f, t: keyAtFrame(times, f), offsets: offs });
-    }
-  }
+  problems.throwIfAny();
+  const keys = composeGroupKeys(legs, resolved, times, names, perFrame, states);
   return { reading: { ...legs, keys }, groups };
 }

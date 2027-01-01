@@ -36,7 +36,7 @@ export function composeTracks(inputs: RunInputs, solved: SolvedPose, drawOrder: 
   const own = (shadeTracks.length === 0 ? r.animation.tracks : [...r.animation.tracks, ...shadeTracks]) as unknown as RigcTrack[];
   const T = r.animation.duration;
   let idle: IdleReading | null = null;
-  if (!(idleName in animations)) say(`  IDLE   ${input.motion === null ? 'the rig has no motion spec' : `the rig's motion spec has no animation "idle" (it has ${Object.keys(animations).join(', ') || 'none'})`}; no idle read (--idle names another)`);
+  if (!Object.hasOwn(animations, idleName)) say(`  IDLE   ${input.motion === null ? 'the rig has no motion spec' : `the rig's motion spec has no animation "idle" (it has ${Object.keys(animations).join(', ') || 'none'})`}; no idle read (--idle names another)`);
   else {
     const setupOf = (t: Target, property: string, sample: unknown): unknown => {
       if (t.kind === 'slot' && property === 'attachment') return slots.get(t.name)?.setup;
