@@ -1,13 +1,12 @@
 import { percentile } from './legs.ts';
-import { aimEnds, descends, rigPoint } from './map.ts';
 import type { Alternates } from './retarget-alternates.ts';
-import { DEG } from './retarget-geometry.ts';
 import type { RetargetInput } from './retarget-input.ts';
 import type { LegMeasurements } from './retarget-legs.ts';
+import { nodKeys } from './retarget-nod-keys.ts';
+import { neckLength, nodAncestors, nodBaseline, nodProblem, nodReference } from './retarget-nod-signal.ts';
 import { formatNodLine, r3, wrap } from './retarget-readings.ts';
-import { median } from './retarget-scale.ts';
 import type { DirectTargets } from './retarget-targets.ts';
-import type { Pt, NodWindow, HeadNodReading, NodSkipped, MotionKey, MotionTrack } from './retarget-types.ts';
+import type { Pt, NodWindow, HeadNodReading, NodSkipped, MotionTrack } from './retarget-types.ts';
 import type { WorldPose } from './retarget-world.ts';
 import { overflow, RANGE_SLACK, type Switches } from './switch.ts';
 
@@ -38,7 +37,7 @@ export interface Nod {
 export function readNod(
   input: RetargetInput, world: WorldPose, measurements: LegMeasurements, sw: Switches,
 ): Nod {
-  const { map, rest, opts, t, n, series, heldOf, scale, keyTimes } = input;
+  const { map, rest, opts, t, n, series, heldOf, keyTimes } = input;
   const { scales, inPlace, poseScale } = measurements;
   const { turnAbove } = world;
   let headNodBone: string | null = null;
@@ -60,7 +59,7 @@ export function readNod(
       const skip = (why: string): void => {
         nodSkipped = { bone: hb, chain: c.name, why };
       };
-      if (c.nod === false) {
+      if (Object.hasOwn(c, 'nod') && c.nod === false) {
         skip(`the chain declares "nod": false`);
         break;
       }
@@ -72,111 +71,53 @@ export function readNod(
         skip(`a set's offsets translate bone "${hb}"`);
         break;
       }
-      let underScaled: string | null = null;
-      for (let a = rest.get(hb)!.parent; a !== null; a = rest.get(a)!.parent) if (scales.has(a) && underScaled === null) underScaled = a;
-      if (underScaled !== null) {
-        skip(`bone "${hb}" hangs below the scaled bone "${underScaled}"`);
+      const ancestors = nodAncestors(rest, hb);
+      const underScaled = ancestors.find(a => scales.has(a.name));
+      if (underScaled !== undefined) {
+        skip(`bone "${hb}" hangs below the scaled bone "${underScaled.name}"`);
         break;
       }
-      const rEye = series.get('r_eye')!;
-      const lEye = series.get('l_eye')!;
       const neckSeries = series.get('neck') ?? (() => {
         const h = heldOf('neck');
         return 'never' in h ? undefined : h.at;
       })();
-      let nodScale: number | null = scale?.factor ?? null;
-      if (nodScale === null && ha.includes('>')) {
-        const [pa, pb] = aimEnds(hb, ha);
-        const a0 = rigPoint(rest, pa)!;
-        const b0 = rigPoint(rest, pb)!;
-        const rigEye = Math.hypot(b0[0] - a0[0], b0[1] - a0[1]);
-        const refEye = median(rEye.map((re, i) => Math.hypot(lEye[i]![0] - re[0], lEye[i]![1] - re[1])));
-        if (refEye > 1e-6 && rigEye > 1e-6) nodScale = rigEye / refEye;
+      if (neckSeries === undefined) {
+        skip('neck is good on no frame');
+        break;
       }
-      if (neckSeries === undefined) skip('neck is good on no frame');
-      else if (nodScale === null) skip(`no scale: the map translates no bone and aim ${JSON.stringify(ha)} names no two points to measure the eye distance on`);
-      if (neckSeries !== undefined && nodScale !== null) {
-        const bone = rest.get(hb)!;
-        const parent = bone.parent === null ? null : rest.get(bone.parent)!;
-        let neckRestLen = 0;
-        if (rest.has('neck') && descends(rest, hb, 'neck')) {
-          const nk = rest.get('neck')!;
-          neckRestLen = Math.hypot(bone.worldX - nk.worldX, bone.worldY - nk.worldY);
+      const { refEN, nodScale } = nodReference(input, hb, ha, neckSeries);
+      if (nodScale === null) {
+        skip(`no scale: the map translates no bone and aim ${JSON.stringify(ha)} names no two points to measure the eye distance on`);
+        break;
+      }
+      const neckRestLen = neckLength(rest.get(hb)!, ancestors);
+      const maxNod = !inPlace && neckRestLen > 1e-6 ? 0.02 * neckRestLen : Infinity;
+      const halfWin = Math.max(1, Math.round(0.5 / Math.max(1e-6, (keyTimes[n - 1]! - keyTimes[0]!) / Math.max(1, n - 1))));
+      const windowed = maxNod < Infinity && n > 2 * halfWin;
+      // #241: on a `clean --loop` sequence the window wraps (the last frame runs into the first), as clean's own
+      // windows do; cut at the ends instead, the two ends of the loop are read against different baselines.
+      const nodWindow: NodWindow = !windowed ? 'in-place' : opts.loop === true ? 'wrapped' : 'cut';
+      const nodBase = nodBaseline(refEN, nodWindow, halfWin);
+      const rawNod = refEN.map((v, i) => (v - nodBase[i]!) * nodScale!);
+      const bad = rawNod.findIndex(v => !Number.isFinite(v));
+      if (bad >= 0) nodProblem(hb, `frame ${bad} raw nod is ${rawNod[bad]}, expected finite travel before clamping`);
+      const p90Nod = maxNod < Infinity ? percentile(rawNod.map((v) => Math.abs(v)), 0.92) : 0;
+      const kneeNod = 0.82 * maxNod;
+      const dy = rawNod.map((v) => {
+        if (p90Nod > maxNod && Math.abs(v) > kneeNod) {
+          const tail = kneeNod + (Math.abs(v) - kneeNod) * ((maxNod - kneeNod) / (p90Nod - kneeNod));
+          return Math.sign(v) * Math.min(maxNod, tail);
         }
-        if (neckRestLen <= 1e-6) {
-          for (let a = parent; a !== null; a = a.parent === null ? null : rest.get(a.parent)!) {
-            const d = Math.hypot(bone.worldX - a.worldX, bone.worldY - a.worldY);
-            if (d > 1e-6) {
-              neckRestLen = d;
-              break;
-            }
-          }
-        }
-        const maxNod = !inPlace && neckRestLen > 1e-6 ? 0.02 * neckRestLen : Infinity;
-        const refEN = rEye.map((re, i) => -((re[1] + lEye[i]![1]) / 2 - neckSeries[i]![1]));
-        const halfWin = Math.max(1, Math.round(0.5 / Math.max(1e-6, (keyTimes[n - 1]! - keyTimes[0]!) / Math.max(1, n - 1))));
-        const windowed = maxNod < Infinity && n > 2 * halfWin;
-        // #241: on a `clean --loop` sequence the window wraps (the last frame runs into the first), as clean's own
-        // windows do; cut at the ends instead, the two ends of the loop are read against different baselines.
-        const nodWindow: NodWindow = !windowed ? 'in-place' : opts.loop === true ? 'wrapped' : 'cut';
-        const around = (xs: readonly number[], i: number): number[] => {
-          if (nodWindow !== 'wrapped') return xs.slice(Math.max(0, i - halfWin), Math.min(n, i + halfWin + 1));
-          const out: number[] = [];
-          for (let j = i - halfWin; j <= i + halfWin; j++) out.push(xs[((j % n) + n) % n]!);
-          return out;
-        };
-        const nodMed = windowed ? refEN.map((_, i) => median(around(refEN, i))) : refEN.map(() => refEN[0]!);
-        const nodBase = windowed
-          ? nodMed.map((_, i) => {
-              const sl = around(nodMed, i);
-              return sl.reduce((a, b) => a + b, 0) / sl.length;
-            })
-          : nodMed;
-        const rawNod = refEN.map((v, i) => (v - nodBase[i]!) * nodScale!);
-        const p90Nod = maxNod < Infinity ? percentile(rawNod.map((v) => Math.abs(v)), 0.92) : 0;
-        const kneeNod = 0.82 * maxNod;
-        const dy = rawNod.map((v) => {
-          if (p90Nod > maxNod && Math.abs(v) > kneeNod) {
-            const tail = kneeNod + (Math.abs(v) - kneeNod) * ((maxNod - kneeNod) / (p90Nod - kneeNod));
-            return Math.sign(v) * Math.min(maxNod, tail);
-          }
-          return Math.max(-maxNod, Math.min(maxNod, v));
-        });
-        const residual = rawNod.map((v, i) => v - dy[i]!);
-        const keyed = dy.some((v) => Math.abs(r3(v)) > 0);
-        headNodReading = { bone: hb, chain: c.name, maxNod, rawY: rawNod, clampedY: dy, residual, window: nodWindow, halfWin: windowed ? halfWin : 0, keyed };
-        if (keyed) {
-          const keys: MotionKey[] = [];
-          const nod: Pt[] = [];
-          const ref0 = refEN[0]! / (poseScale?.[0] ?? 1);
-          for (let i = 0; i < n; i++) {
-            const wy = dy[i]!;
-            const wy0 = Math.max(-maxNod, Math.min(maxNod, (refEN[i]! / (poseScale?.[i] ?? 1) - ref0) * nodScale!));
-            let lx = 0;
-            let ly = r3(wy);
-            let awx = 0;
-            let awy = r3(wy0);
-            if (parent !== null) {
-              const r = turnAbove(parent.name, i) / DEG;
-              const pa = Math.cos(r) * parent.a - Math.sin(r) * parent.c;
-              const pb = Math.cos(r) * parent.b - Math.sin(r) * parent.d;
-              const pc = Math.sin(r) * parent.a + Math.cos(r) * parent.c;
-              const pd = Math.sin(r) * parent.b + Math.cos(r) * parent.d;
-              const det = pa * pd - pb * pc;
-              lx = r3((-pb * wy) / det);
-              ly = r3((pa * wy) / det);
-              const lx0 = r3((-pb * wy0) / det);
-              const ly0 = r3((pa * wy0) / det);
-              awx = pa * lx0 + pb * ly0;
-              awy = pc * lx0 + pd * ly0;
-            }
-            keys.push({ t: keyTimes[i]!, v: [lx, ly] });
-            nod.push([awx, awy]);
-          }
-          headNodBone = hb;
-          headNod = nod;
-          headNodTrack = { bone: hb, property: 'translate', keys };
-        }
+        return Math.max(-maxNod, Math.min(maxNod, v));
+      });
+      const residual = rawNod.map((v, i) => v - dy[i]!);
+      const keyed = dy.some((v) => Math.abs(r3(v)) > 0);
+      headNodReading = { bone: hb, chain: c.name, maxNod, rawY: rawNod, clampedY: dy, residual, window: nodWindow, halfWin: windowed ? halfWin : 0, keyed };
+      if (keyed) {
+        const { keys, nod } = nodKeys(headNodReading, refEN, nodScale, poseScale, keyTimes, ancestors[0] ?? null, turnAbove);
+        headNodBone = hb;
+        headNod = nod;
+        headNodTrack = { bone: hb, property: 'translate', keys };
       }
       break;
     }
@@ -204,7 +145,7 @@ export function coupleNod(
     if (tg !== undefined) {
       const above = mappedAbove(hb);
       const hc = map.chains.find((c) => c.bones.includes(hb));
-      const limits = hc?.range[hb];
+      const limits = hc !== undefined && Object.hasOwn(hc.range, hb) ? hc.range[hb] : undefined;
       const cov = hc !== undefined ? covered.get(hc.name) : undefined;
       for (let i = 0; i < n; i++) {
         const nodY = nodCoupled[i]!;
@@ -212,10 +153,12 @@ export function coupleNod(
         let next = wrap(tg[i]! + NOD_RESIDUAL_HEAD_GAIN * nodY);
         if (limits !== undefined && cov?.[i] !== true) {
           const key = wrap((next - restOf.get(hb)!) - (above === null ? 0 : turn(above, i)));
+          if (!Number.isFinite(key)) nodProblem(hb, `frame ${i} relative angle is ${key}, expected finite degrees`);
           if (overflow(key, limits) > RANGE_SLACK) {
             next = wrap(next + Math.min(Math.max(key, limits[0]), limits[1]) - key);
           }
         }
+        if (!Number.isFinite(next)) nodProblem(hb, `frame ${i} coupled angle is ${next}, expected finite degrees`);
         tg[i] = next;
       }
     }
