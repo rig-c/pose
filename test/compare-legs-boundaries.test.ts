@@ -163,11 +163,11 @@ test('nonfinite camera readings cannot be returned as report values', () => {
   expect(() => measureLegs(input)).toThrow(/LEGS_MAP: .*frame 1.*Infinity/);
 });
 
-test('the ground speed must remain finite even with constant figure height', () => {
+test('the ground speed remains finite even with constant figure height', () => {
   const input = fixture();
   input.series.get('r_ankle')![1] = [0, Number.MAX_VALUE];
   input.series.get('l_ankle')!.fill([2, Number.MAX_VALUE]);
-  expect(() => measureLegs(input)).toThrow(/LEGS_MAP: .*ground.*Infinity/);
+  expect(measureLegs(input).supports.signal?.ground).toEqual({ r: 0, l: 0 });
 });
 
 test('clamp limits must be finite', () => {

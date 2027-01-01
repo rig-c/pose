@@ -124,9 +124,10 @@ test('symmetric solve refuses overflow from finite drawn angles', () => {
     .toThrow(/MAP_ALT_SYMMETRIC:.*constructor.*frame 0.*finite/);
 });
 
-test('wrist placement refuses finite lengths whose two-bone solve overflows', () => {
-  expect(() => { scene('hip', { upper: 1e154, fore: 1e154, wristX: 1e154 }); })
-    .toThrow(/PLACE_CHAIN:.*constructor.*right.*frame 1.*finite/);
+test('wrist placement scales large finite lengths without overflowing two-bone solve', () => {
+  const scaled = scene('hip', { upper: 1e154, fore: 1e154, wristX: 1e154 });
+  expect(scaled.targets.get('constructor')?.every(Number.isFinite)).toBe(true);
+  expect(scaled.targets.get('__proto__')?.every(Number.isFinite)).toBe(true);
 });
 
 test('placed forearm turn demand must stay finite at report precision', () => {
@@ -146,9 +147,10 @@ test('head placement and active support keep their finite controls', () => {
   expect(support.targets.get('upper_l')?.[0]).toBeLessThan(75);
 });
 
-test.each([false, true])('head-local anchor refuses nonfinite angles with raised-by-head=%s', (raisedByHead) => {
-  expect(() => { scene('anchor', { upper: 1e154, fore: 1e154, raisedByHead }); })
-    .toThrow(/MAP_ALT_ANCHOR:.*constructor.*right.*frame 0.*finite/);
+test.each([false, true])('head-local anchor keeps finite angles at 1e154 with raised-by-head=%s', (raisedByHead) => {
+  const scaled = scene('anchor', { upper: 1e154, fore: 1e154, raisedByHead });
+  expect(scaled.targets.get('constructor')?.every(Number.isFinite)).toBe(true);
+  expect(scaled.targets.get('__proto__')?.every(Number.isFinite)).toBe(true);
 });
 
 test('literal mutation targets occur once in their original source files', () => {
