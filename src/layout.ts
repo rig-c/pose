@@ -34,54 +34,31 @@
  *   of a bound group must hang on the bone the map gives the segment (or under
  *   it, through no other chain's bone), and no target slot on a limb's
  *   (`LAYOUT_BINDING_BONES`).
- * - **The rule.** Per frame, the forearm's depth: what its segment adds to the
- *   wrist over the elbow, sign × rest × √(1 − ratio²) px (#281's
- *   `segmentDepth`; + toward the camera). In front of its target where that
- *   depth is toward the camera by at least the tie, behind it otherwise, for
- *   adjacent chest targets; an unnamed segment holds setup there. At an explicit
- *   hip-line target (#434), only nonzero depth at or beyond the signed tie
- *   decides front or back; inside the tie or unread holds the previous order.
- *   Leading undecided frames use setup, or the final decided order on a loop.
- *   An entirely undecided clip retains setup. The tie is the
- *   legs' (#281, #336), scaled to what is read: √(1 − 0.95²) × the forearm's
- *   rest length, what a forearm inside the flat band can hide. The forearm's
- *   own lean is read, not the wrist's depth from the shoulder: the trunk is
- *   near the picture plane through the shoulder, and the upper arm's derived
- *   sign is a gait's reading, not a measurement (rig-c/pose#358: a sign says
- *   which way a segment points, not which part is nearer). A group's block and
- *   its target change places in their run; a key is written where the whole
- *   order changes, half a frame before the frame it shows on, as the legs'
- *   (`keyAtFrame`). The legs' keys are complete statements, and a group's run
- *   is kept apart from a keyed leg pair's (else the group is not keyed), so
- *   the two merge into one timeline. For an explicit hip-line target, the trunk
- *   includes pelvis art (#431): the map's consecutive r_hip/l_hip joints identify
- *   its bone, not a slot name. Nonadjacent forearms compose over the legs' total
- *   order and are encoded once against setup. No layout means an explicit
- *   not-keyed reading, with no target guessed.
+ * - The depth rule and tie threshold are described in layout-group-depth.ts.
  *
  * Pure but for `readLayout`, which reads the files beside the rig.
  */
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { drawnOf, restLength, runsOf, type Joints } from './layout-depth.ts';
-import type { LayoutTarget, LayoutPlacement, Layout, LayoutGroup, GroupOrder } from './layout-report.ts';
-import { segmentDepth } from './depth.ts';
+import { runsOf, type Joints } from './layout-depth.ts';
+import { groupDepth } from './layout-group-depth.ts';
+import { layoutBones, resolvePlacement, segmentBone } from './layout-groups.ts';
+import type { LayoutTarget, LayoutPlacement, Layout, GroupOrder } from './layout-report.ts';
 import type { DrawOrderOffset, DrawOrderReading } from './draworder.ts';
 import type { JointMap, Rest } from './map.ts';
-import { DEPTH_SEGMENTS, type DepthSegment, type FrameDepth } from './pose.ts';
+import { DEPTH_SEGMENTS, type FrameDepth } from './pose.ts';
 import { isObject, parseJson, Problems, refuseUnknownKeys, typeName } from './problems.ts';
-import { arrangement, composeGroupKeys, type Resolved } from './layout-offsets.ts';
+import { composeGroupKeys, type Resolved } from './layout-offsets.ts';
 import { groupName, LAYOUT_DEPTHS, sameList, stringList, type LayoutBinding } from './layoutmap.ts';
 
+export { missingLayoutGroups } from './layout-groups.ts';
 export { groupLines, groupsReport } from './layout-report.ts';
 export type { LayoutTarget, LayoutPlacement, Layout, LayoutGroup, GroupOrder } from './layout-report.ts';
 export { groupName, LAYOUT_AGAINST, LAYOUT_DEPTHS, readLayoutBindings, type LayoutAgainst, type LayoutBinding, type LayoutDepth } from './layoutmap.ts';
 
 export const LAYOUT_FILE = 'layout.json';
 export const LAYOUT_SPEC = 'rig-parts-layout/1';
-/** √(1 − 0.95²): what a segment inside the flat band can hide, per unit of its rest length (the legs' tie, #281). */
-const TIE_PER_LENGTH = Math.sqrt(1 - 0.95 * 0.95);
 
 const sha = (b: Uint8Array | string): string => createHash('sha256').update(b).digest('hex');
 const targetText = (t: LayoutTarget): string => ('limb' in t ? `limb "${t.limb}"` : `part "${t.part}"`);
@@ -174,16 +151,6 @@ function adjacencyProblems(p: Problems, layout: Layout, names: readonly string[]
   }
 }
 
-/** The map bone that carries `segment` (the chain naming its two joints in a row), or null. */
-function segmentBone(map: JointMap, segment: DepthSegment): string | null {
-  const [a, b] = DEPTH_SEGMENTS[segment];
-  for (const c of map.chains) {
-    const k = c.joints.indexOf(a);
-    if (k >= 0 && c.joints[k + 1] === b && c.bones[k] !== undefined) return c.bones[k]!;
-  }
-  return null;
-}
-
 /** The limb joints: a chain naming one maps a limb (an arm or a leg). */
 const LIMB_JOINTS = new Set(['r_elbow', 'r_wrist', 'l_elbow', 'l_wrist', 'r_knee', 'r_ankle', 'l_knee', 'l_ankle']);
 
@@ -216,19 +183,7 @@ export function bindingProblems(layout: Layout | null, bindings: readonly Layout
 export function resolveGroups(layout: Layout, bindings: readonly LayoutBinding[], map: JointMap, rest: Rest, order: ReadonlyArray<{ name: string; bone: string }>, legRuns: ReadonlyArray<[number, number]>): { groups: Resolved[]; problems: Problems } {
   const p = new Problems();
   const names = order.map((s) => s.name);
-  const boneOf = new Map(order.map((s) => [s.name, s.bone]));
-  const mapped = new Map(map.chains.flatMap((c) => c.bones.map((b) => [b, c] as const)));
-  /** The first chain-mapped bone at or above `bone`, and its chain. */
-  const owner = (bone: string) => {
-    for (let b: string | null = bone; b !== null; b = rest.get(b)?.parent ?? null) {
-      const c = mapped.get(b);
-      if (c !== undefined) return { bone: b, chain: c };
-    }
-    return null;
-  };
-  // Anatomy comes from explicit consecutive hip joints, never from a chain, slot or bone name.
-  const hipBones = new Set(map.chains.flatMap((c) => c.bones.filter((_, i) => (c.joints[i] === 'r_hip' && c.joints[i + 1] === 'l_hip') || (c.joints[i] === 'l_hip' && c.joints[i + 1] === 'r_hip'))));
-  const pelvisSlots = new Set(order.filter((s) => hipBones.has(owner(s.bone)?.bone ?? '')).map((s) => s.name));
+  const { boneOf, owner, pelvisSlots } = layoutBones(map, rest, order);
   adjacencyProblems(p, layout, names, pelvisSlots);
   const groups: Resolved[] = [];
   for (const pl of layout.placements) {
@@ -252,43 +207,9 @@ export function resolveGroups(layout: Layout, bindings: readonly LayoutBinding[]
       return o !== null && o.chain.joints.some((j) => LIMB_JOINTS.has(j));
     });
     if (limbTarget.length > 0) p.add('LAYOUT_BINDING_BONES', `${where}: target slot(s) ${limbTarget.map((n) => `"${n}" (chain "${owner(boneOf.get(n)!)!.chain.name}")`).join(', ')} are a limb's, not the trunk's`);
-    const s = pl.slots.map((n) => names.indexOf(n));
-    const t = pl.target_slots.map((n) => names.indexOf(n));
-    const lo = Math.min(...s, ...t);
-    const hi = Math.max(...s, ...t);
-    const setup = pl.before !== undefined ? 'before' : 'after';
-    const group: LayoutGroup = { limb: pl.limb, parts: [...pl.parts], depth: b.depth, against: b.against, setup, slots: [...pl.slots], target: [...pl.target_slots], keyed: true, tie: null };
-    const pelvis = pl.target_slots.every((n) => pelvisSlots.has(n));
-    const leg = legRuns.find(([a, z]) => pelvis ? [...s, ...t].some((i) => a <= i && i <= z) : a <= hi && lo <= z);
-    if (leg !== undefined) {
-      group.keyed = false;
-      group.why = `its run (setup slots ${lo}–${hi}) overlaps a keyed leg pair's (${leg[0]}–${leg[1]}), and one key cannot order both`;
-    }
-    groups.push({ group, lo, hi, front: arrangement(names, lo, pl.target_slots, pl.slots), back: arrangement(names, lo, pl.slots, pl.target_slots), ...(pelvis ? { pelvis: true } : {}) });
+    groups.push(resolvePlacement(pl, b, names, pelvisSlots, legRuns));
   }
   return { groups, problems: p };
-}
-
-/** #431: absent layout is an explicit not-keyed reading, never a guessed target or depth source. */
-export function missingLayoutGroups(map: JointMap, rest: Rest, order: ReadonlyArray<{ name: string; bone: string }>, frames: number): GroupOrder[] {
-  const mapped = new Set(map.chains.flatMap((c) => c.bones));
-  return LAYOUT_DEPTHS.flatMap((depth) => {
-    const bone = segmentBone(map, depth);
-    if (bone === null) return [];
-    const own = (name: string): boolean => {
-      for (let b: string | null = name; b !== null; b = rest.get(b)?.parent ?? null) {
-        if (b === bone) return true;
-        if (mapped.has(b)) return false;
-      }
-      return false;
-    };
-    const slots = order.filter((s) => own(s.bone)).map((s) => s.name);
-    if (slots.length === 0) return [];
-    const limb = map.chains.find((c) => c.bones.includes(bone))!.name;
-    return [{ limb, parts: [], depth, against: 'trunk' as const, setup: null, slots, target: [], keyed: false, tie: null,
-      why: 'no limb layout; rig-parts rig writes layout.json beside rig.json from the config limb layout; bind its depth in the map layout',
-      front: [], back: [], frames: { front: 0, back: 0, unread: frames }, depthPx: Array<number | null>(frames).fill(null) }];
-  });
 }
 
 /**
@@ -303,21 +224,7 @@ export function keyGroups(legs: DrawOrderReading, resolved: readonly Resolved[],
   const states: Array<Array<'front' | 'back' | null>> = [];
   const problems = new Problems();
   for (const r of resolved) {
-    const rest = restLength(track, depth, r.group.depth);
-    const tie = rest === null ? null : Math.round(TIE_PER_LENGTH * rest * 100) / 100;
-    if (tie !== null && !Number.isFinite(tie)) {
-      problems.add('POSE_DEPTH', `${groupName(r.group)}: ${r.group.depth} rest length ${rest}px gives a tie threshold of ${tie}px; required a finite threshold`);
-    }
-    const z = track.map((j, i) => {
-      const d = depth[i]?.[r.group.depth];
-      const len = drawnOf(j, r.group.depth);
-      if (d === undefined || len === null) return null;
-      const value = Math.round(segmentDepth(d, len) * 100) / 100;
-      if (!Number.isFinite(value)) {
-        problems.add('POSE_DEPTH', `${groupName(r.group)}, frame ${i}: ${r.group.depth} length ${len}px at ratio ${d.ratio} gives depth ${value}px; required a finite depth`);
-      }
-      return value;
-    });
+    const { tie, z } = groupDepth(r, track, depth, problems);
     // Preserve adjacent chest semantics; only an explicit pelvis target holds undecided depths (#434).
     const chest = z.map((v): 'front' | 'back' | null => (v === null || tie === null ? null : v > 0 && v >= tie ? 'front' : 'back'));
     const pass = (start: 'front' | 'back'): Array<'front' | 'back'> => {
