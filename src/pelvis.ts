@@ -54,8 +54,9 @@ import { personTrack, readPoseSequence, writePoseSequence, type Joint } from './
 import { Problems } from './problems.ts';
 import { pictureAngle, wrap } from './retarget.ts';
 import { makeOutDirs, planOutDirs } from './outdir.ts';
-import { type Pt, type RGB, type PelvisMode, PELVIS_MODES, FIGURE_DIFF, GARMENT_DIFF, HOLD, DITHER_RADIUS, MAX_TILT, MIN_COVER, MAX_RMS, MIN_SPAN, CUE_SPREAD, LEG_AT, LEAVE, type Reading, type CueTilts, type CueDetail, type Frame, diff, median, fitLine } from './pelvis-frame.ts';
+import { type Pt, type RGB, type PelvisMode, PELVIS_MODES, FIGURE_DIFF, GARMENT_DIFF, HOLD, DITHER_RADIUS, MAX_TILT, MIN_COVER, MAX_RMS, CUE_SPREAD, type Reading, type CueTilts, type CueDetail, type Frame, diff, median, fitLine } from './pelvis-frame.ts';
 import { toBandTop, notTheBand } from './pelvis-band.ts';
+import { meanOf, readGarment, hemPoints, thighRoots } from './pelvis-garment.ts';
 import { readPelvisKeys } from './pelvis-keys.ts';
 import { pelvisRegion } from './pelvis-region.ts';
 import { declinedRuns, viaNote, withPelvis } from './pelvis-track.ts';
@@ -143,31 +144,6 @@ function silhouette(f: Frame, c: Pt, span: number, x0: number, x1: number, cols:
   if (fit === null) return { kind: 'no line', why: 'the best line\'s pixels do not fit a line (fewer than three, or one column)' };
   if (fit.rms > MAX_RMS) return { kind: 'not a straight edge', why: `the best line's pixels lie ${fit.rms.toFixed(2)} px from it (root mean square > ${MAX_RMS}); not a straight edge` };
   return { tilt: tiltOf(fit.m, rHip, lHip), cover: share, rms: fit.rms };
-}
-
-/** The mean colour of the unmasked pixels in the window `DITHER_RADIUS` either side of (x, y), or null when all are masked. Cached per frame. */
-function meanOf(f: Frame): (x: number, y: number) => RGB | null {
-  const cache = new Map<number, RGB | null>();
-  return (x, y) => {
-    const key = y * f.w + x;
-    const hit = cache.get(key);
-    if (hit !== undefined) return hit;
-    const s: RGB = [0, 0, 0];
-    let n = 0;
-    for (let v = Math.max(0, y - DITHER_RADIUS); v <= Math.min(f.h - 1, y + DITHER_RADIUS); v++) {
-      for (let u = Math.max(0, x - DITHER_RADIUS); u <= Math.min(f.w - 1, x + DITHER_RADIUS); u++) {
-        if (f.masked(u, v)) continue;
-        const p = f.rgb(u, v);
-        s[0] += p[0];
-        s[1] += p[1];
-        s[2] += p[2];
-        n++;
-      }
-    }
-    const m: RGB | null = n === 0 ? null : [s[0] / n, s[1] / n, s[2] / n];
-    cache.set(key, m);
-    return m;
-  };
 }
 
 /** `out.fit`, when given, receives the edge read (rig-c/pose#342 looks at what lies above it). */
@@ -261,135 +237,18 @@ function waistband(f: Frame, c: Pt, span: number, x0: number, x1: number, cols: 
  * uncovered band); fewer than two, or two that differ by more than `CUE_SPREAD`, decline the frame by name.
  */
 function belowCover(f: Frame, c: Pt, span: number, x0: number, x1: number, cols: number, rHip: Pt, lHip: Pt, pt: (n: Body18) => Pt | null): { reading: Reading; detail: CueDetail | null } {
-  const r = Math.max(2, 0.3 * span);
-  const mean = meanOf(f);
-  const disc = (at: Pt): RGB | null => {
-    const ps: RGB[] = [];
-    for (let y = Math.floor(at[1] - r); y <= Math.ceil(at[1] + r); y++) {
-      for (let x = Math.floor(at[0] - r); x <= Math.ceil(at[0] + r); x++) {
-        if (x < 0 || y < 0 || x >= f.w || y >= f.h || Math.hypot(x - at[0], y - at[1]) > r || f.masked(x, y)) continue;
-        const p = mean(x, y);
-        if (p !== null) ps.push(p);
-      }
-    }
-    return ps.length === 0 ? null : ([0, 1, 2].map((k) => median(ps.map((p) => p[k]!))) as RGB);
-  };
-  const holds = (at: Pt, g: RGB) => {
-    let n = 0;
-    let k = 0;
-    for (let y = Math.floor(at[1] - r); y <= Math.ceil(at[1] + r); y++) {
-      for (let x = Math.floor(at[0] - r); x <= Math.ceil(at[0] + r); x++) {
-        if (x < 0 || y < 0 || x >= f.w || y >= f.h || Math.hypot(x - at[0], y - at[1]) > r || f.masked(x, y)) continue;
-        const p = mean(x, y);
-        if (p === null) continue;
-        n++;
-        if (diff(p, g) <= GARMENT_DIFF) k++;
-      }
-    }
-    return n > 0 && k >= HOLD * n;
-  };
-  const mid = disc(c);
-  if (mid === null) return { reading: { kind: 'hips behind a forearm', why: 'the hips\' midpoint is covered by a forearm; no garment colour to read' }, detail: null };
-  let g: RGB = mid;
-  for (const drop of [0, r, 2 * r]) {
-    const at: Pt = [c[0], c[1] + drop];
-    const p = drop === 0 ? mid : disc(at);
-    if (p !== null && diff(p, f.bg) > FIGURE_DIFF && holds(at, p)) {
-      g = p;
-      break;
-    }
-  }
-  if (diff(g, f.bg) <= FIGURE_DIFF) return { reading: { kind: 'no garment over the hips', why: `the colour at the hips' midpoint (${g.map((v) => v.toFixed(0)).join(', ')}) is the background's (${f.bg.map((v) => v.toFixed(0)).join(', ')})` }, detail: null };
-  const knee = { r: pt('r_knee'), l: pt('l_knee') };
-  const hip = { r: rHip, l: lHip };
-  const legs = { r: null as RGB | null, l: null as RGB | null };
-  for (const s of ['r', 'l'] as const) {
-    const k = knee[s];
-    if (k === null) continue;
-    const L = disc([hip[s][0] + LEG_AT * (k[0] - hip[s][0]), hip[s][1] + LEG_AT * (k[1] - hip[s][1])]);
-    if (L !== null && diff(L, g) > GARMENT_DIFF) legs[s] = L;
-  }
-  const others = [f.bg, ...(legs.r !== null ? [legs.r] : []), ...(legs.l !== null ? [legs.l] : [])];
-  if (others.length === 1) return { reading: { kind: 'no leg below the garment', why: `neither thigh carries a colour of its own ${LEG_AT} of the way to its knee (${knee.r === null || knee.l === null ? 'a knee has no position' : 'both within ' + GARMENT_DIFF + ' of the garment\'s'}); nothing below the garment to tell its hem by` }, detail: null };
-  // Garment: nearest the garment's colour among it, the legs' and the ground's (a tie is garment). Null where every pixel of the window is masked.
-  const isGarment = (x: number, y: number): boolean | null => {
-    if (x < 0 || y < 0 || x >= f.w || y >= f.h || f.masked(x, y)) return null;
-    const p = mean(x, y);
-    if (p === null) return null;
-    return diff(p, g) <= Math.min(...others.map((o) => diff(p, o)));
-  };
+  const garment = readGarment(f, c, span, rHip, lHip, pt);
+  if ('reading' in garment) return garment;
+  const { mean, g, legs, isGarment } = garment;
   const why: CueDetail['why'] = {};
   // The hem.
-  const hemPts: Pt[] = [];
-  const yEnd = Math.min(f.h - 1, Math.floor(c[1] + 2.5 * span));
-  for (let x = x0; x <= x1; x++) {
-    let inside = false;
-    let last = -1;
-    let out = 0;
-    for (let y = Math.max(0, Math.round(c[1])); y <= yEnd; y++) {
-      const gm = isGarment(x, y);
-      if (gm === null) {
-        if (inside) break;
-        continue;
-      }
-      if (gm) {
-        inside = true;
-        last = y;
-        out = 0;
-      } else if (inside && ++out >= LEAVE) {
-        hemPts.push([x, last]);
-        break;
-      }
-    }
-  }
+  const hemPts = hemPoints(f, c, span, x0, x1, isGarment);
   const hemFit = hemPts.length >= MIN_COVER * cols ? fitLine(hemPts) : null;
   let hem: number | null = null;
   if (hemFit === null) why.hem = hemPts.length < MIN_COVER * cols ? `the hem is found in ${hemPts.length} of the ${cols} columns between the hips (< ${100 * MIN_COVER}%)` : 'the hem rows do not fit a line';
   else hem = tiltOf(hemFit.m, rHip, lHip);
   // The thigh roots.
-  const root = { r: null as Pt | null, l: null as Pt | null };
-  const rootWhy: string[] = [];
-  const paths: Array<[Pt, Pt]> = [];
-  for (const s of ['r', 'l'] as const) {
-    const k = knee[s];
-    if (k === null) {
-      rootWhy.push(`${s}_knee has no position`);
-      continue;
-    }
-    const h = hip[s];
-    paths.push([h, k]);
-    const len = Math.hypot(k[0] - h[0], k[1] - h[1]);
-    const n = Math.ceil(len / 0.5);
-    let inside = false;
-    let last: Pt | null = null;
-    let out = 0;
-    let hidden = false;
-    for (let i = 0; i <= n; i++) {
-      const p: Pt = [h[0] + (i / n) * (k[0] - h[0]), h[1] + (i / n) * (k[1] - h[1])];
-      const gm = isGarment(Math.round(p[0]), Math.round(p[1]));
-      if (gm === null) {
-        if (inside) {
-          hidden = true;
-          break;
-        }
-        continue;
-      }
-      if (gm) {
-        inside = true;
-        last = p;
-        out = 0;
-      } else if (inside && ++out * (len / n) >= LEAVE) {
-        root[s] = last;
-        break;
-      }
-    }
-    if (root[s] === null) rootWhy.push(hidden ? `the ${s} thigh's root is behind a forearm` : inside ? `the ${s} thigh does not leave the garment before its knee` : `the ${s} thigh's path carries no garment`);
-  }
-  let roots: number | null = null;
-  if (root.r !== null && root.l !== null) {
-    if (Math.abs(root.l[0] - root.r[0]) < MIN_SPAN) rootWhy.push(`the roots are ${Math.abs(root.l[0] - root.r[0]).toFixed(1)} px apart across (< ${MIN_SPAN})`);
-    else roots = pictureAngle(root.r, root.l);
-  }
+  const { root, paths, roots, rootWhy } = thighRoots(garment);
   if (roots === null) why.roots = rootWhy.join('; ');
   // The band's top, when nothing covers it.
   const edge: { fit?: { m: number; q: number } } = {};

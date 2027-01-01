@@ -63,15 +63,16 @@ import { restMatrix, mul, rot, scaleX, determinant, inv, apply, poseNoScale, DEG
 import type {
   Pt, M2, LegScale, ClampedScaleRun, Side, Feet, Lowered, Step, SpeedSignal, Contact,
   SupportSignal, Floor, BlendFrame, Closure, StanceLower, StancePosed,
-  Stance, StanceState, StanceRun, StanceOver,
+  Stance, StanceState, StanceRun,
 } from './legs-model.ts';
 import {
-  percentile, STRAIGHT_PERCENTILE, SIDES, JUMP_RISE, STILL_FRAMES, STILL_SPEED, JUMP_FRAMES,
+  percentile, STRAIGHT_PERCENTILE, SIDES, STILL_FRAMES, STILL_SPEED, JUMP_FRAMES,
   STEP_SPEED, PLANT_SWITCH, PLANT_SWITCH_SECONDS, DEPTH_BAND, PLANT_BLEND, STANCE_BOUNDS,
 } from './legs-model.ts';
-import { runs, rollingFloor, rangeOf, hipStepOf } from './legs-floor.ts';
+import { runs, rangeOf, hipStepOf } from './legs-floor.ts';
 import { Problems } from './problems.ts';
-import { lowerOf, rangeUsed } from './legs-blend.ts';
+import { frontalSupports, liftSignals } from './legs-support-signals.ts';
+import { fitStance, type StanceReading } from './legs-stance-fit.ts';
 import { projectFigureScale } from './legs-figure-scale.ts';
 
 export { FROZEN_STEP_PX, FROZEN_MIN_FRAMES } from './legs-figure-scale.ts';
@@ -251,50 +252,10 @@ function heightSupportsOf(ankle: Record<Side, readonly Pt[]>, hip: Record<Side, 
 /** The reader; `released` (#113): the frames a supporting foot was released because the lower foot could not take support. */
 function readSupports(ankle: Record<Side, readonly Pt[]>, hip: Record<Side, readonly Pt[]>, times: readonly number[], secondsOf: (run: [number, number]) => number, inPlace: boolean, lowerAnkle: boolean): { feet: Feet; released: number[] } {
   const n = ankle.r.length;
-  const legLength = {} as Record<Side, number>;
-  const problems = new Problems();
-  for (const s of SIDES) {
-    const lengths = ankle[s].map((a, i) => Math.hypot(a[0] - hip[s][i]![0], a[1] - hip[s][i]![1]));
-    const invalid = lengths.findIndex((length) => !Number.isFinite(length));
-    if (invalid >= 0) problems.add('LEGS_MAP', `side "${s}" has hip-to-ankle picture length ${lengths[invalid]}px on frame ${invalid}; support needs finite lengths`);
-    legLength[s] = percentile(lengths, 0.5);
-    if (invalid < 0 && !(legLength[s] > 0)) problems.add('LEGS_MAP', `side "${s}" has median hip-to-ankle picture length ${legLength[s]}px; support needs a positive length`);
-  }
-  problems.throwIfAny();
-  const mean = (legLength.r + legLength.l) / 2;
-  // A jump: both ankles and mid_hip above their rolling floors, for ≥ JUMP_FRAMES frames.
-  // #101: at a hand-over the front foot has not landed yet while the back ankle lifts its heel; when
-  // the front foot lands (the first frame after its lifted run) while the back ankle stays up, a back
-  // ankle that holds its height in y (< STILL_SPEED a frame for STILL_FRAMES frames) is a raised heel.
+  const { legLength, mean, midY, up, raisedHeel, lifted } = liftSignals(ankle, hip, times, n);
   // #142: a run's push-off lifts the ankles off the floor while mid_hip is already rising from its
   // crouch bottom; a jump starts at the first immediately preceding frame where both ankles are above
   // their rolling floors and mid_hip is rising, so the support span ends at its ankle's push-off.
-  const midY = hip.r.map((h, i) => (h[1] + hip.l[i]![1]) / 2);
-  const rises: Array<{ ys: number[]; unit: number }> = [
-    { ys: ankle.r.map((a) => a[1]), unit: legLength.r },
-    { ys: ankle.l.map((a) => a[1]), unit: legLength.l },
-    { ys: midY, unit: mean },
-  ];
-  const up = rises.map(({ ys, unit }) => {
-    const floor = rollingFloor(ys, times);
-    return ys.map((y, i) => floor[i]! - y > JUMP_RISE * unit);
-  });
-  const ankleRuns = { r: runs(up[0]!), l: runs(up[1]!) };
-  const stillY = (s: Side, from: number): boolean => {
-    if (from + STILL_FRAMES > n) return false;
-    for (let k = from; k < from + STILL_FRAMES; k++) {
-      if (!up[s === 'r' ? 0 : 1]![k] || Math.abs(ankle[s][k]![1] - ankle[s][k - 1]![1]) / legLength[s] >= STILL_SPEED) return false;
-    }
-    return true;
-  };
-  const raisedHeel = (a: number, b: number): boolean => {
-    const rSpan = ankleRuns.r.find(([s, e]) => s <= a && b <= e)!;
-    const lSpan = ankleRuns.l.find(([s, e]) => s <= a && b <= e)!;
-    if (rSpan[1] === lSpan[1]) return false;
-    const [fSpan, back]: [[number, number], Side] = rSpan[1] < lSpan[1] ? [rSpan, 'l'] : [lSpan, 'r'];
-    return stillY(back, fSpan[1] + 1);
-  };
-  const lifted = Array.from({ length: n }, (_, i) => up.every((u) => u[i]));
   const jumps = runs(lifted).filter(([a, b]) => b - a + 1 >= JUMP_FRAMES && !raisedHeel(a, b));
   for (const j of jumps) while (j[0] > 1 && up[0]![j[0] - 1] && up[1]![j[0] - 1] && midY[j[0] - 1]! < midY[j[0] - 2]!) j[0]--;
   const jump = new Array<boolean>(n).fill(false);
@@ -527,46 +488,7 @@ function frontalOf(ankle: Record<Side, readonly Pt[]>, hip: Record<Side, readonl
   const height = feet.support.map((s) => s ?? null);
   const signal = (by: SupportSignal['by']): SupportSignal => ({ contradict: sig.contradict, read: sig.read, range, frontal: decides, ground: sig.ground, hipStep, groundResolved, contact: sig.contact, height, by });
   if (!decides) return { ...feet, signal: signal(height.map((s) => (s === null ? null : 'height'))) };
-  const n = height.length;
-  const other = (s: Side): Side => (s === 'r' ? 'l' : 'r');
-  const support: Array<Side | null> = new Array<Side | null>(n).fill(null);
-  const by: SupportSignal['by'] = new Array<'speed' | 'height' | null>(n).fill(null);
-  const fromHeight = (i: number) => {
-    support[i] = height[i]!;
-    by[i] = height[i] === null ? null : 'height';
-  };
-  for (let i = 0; i < n; i++) {
-    const c = sig.contact[i] ?? null;
-    if (c === 'r' || c === 'l') {
-      support[i] = c;
-      by[i] = 'speed';
-    } else if (c === 'both') {
-      let b = i;
-      while (b + 1 < n && sig.contact[b + 1] === 'both') b++;
-      const before = i > 0 ? (support[i - 1] ?? null) : null;
-      const after = b + 1 < n ? (sig.contact[b + 1] ?? null) : null;
-      const landed: Side | null = before !== null ? other(before) : after === 'r' || after === 'l' ? after : null;
-      for (let k = i; k <= b; k++) {
-        if (landed === null) fromHeight(k);
-        else {
-          support[k] = landed;
-          by[k] = 'speed';
-        }
-      }
-      i = b;
-    } else fromHeight(i);
-  }
-  const supports: Feet['supports'] = [];
-  const changes: Feet['changes'] = [];
-  for (let i = 0; i < n; i++) {
-    const s = support[i];
-    if (s === null || s === undefined) continue;
-    const prev = i > 0 ? (support[i - 1] ?? null) : null;
-    if (prev !== s) changes.push({ frame: i, from: prev, to: s });
-    const last = supports[supports.length - 1];
-    if (last !== undefined && last.side === s && last.frames[1] === i - 1) last.frames[1] = i;
-    else supports.push({ side: s, frames: [i, i] });
-  }
+  const { support, supports, changes, by } = frontalSupports(height, sig);
   return { legLength: feet.legLength, support, supports, jumps: feet.jumps, steps: [], changes, signal: signal(by) };
 }
 
@@ -908,11 +830,9 @@ export const STANCE_MIN_SECONDS = 0.1;
  */
 export function stanceOf(feet: Feet, ankle: Record<Side, readonly Pt[]>, tolerance: number, posed: (i: number, free?: Side) => StancePosed, secondsOf: (run: [number, number]) => number, lower?: StanceLower): Stance {
   const n = feet.support.length;
-  const stretch: Stance['stretch'] = new Array(n).fill(null);
   const tracked = new Array<Side | null>(n).fill(null);
   for (const t of feet.tracked ?? []) for (let i = t.frames[0]; i <= t.frames[1]; i++) tracked[i] = t.side;
-  type Read = { state: StanceState; side: Side; height: number };
-  const read: Array<Read | null> = new Array<Read | null>(n).fill(null);
+  const read: Array<StanceReading | null> = new Array<StanceReading | null>(n).fill(null);
   for (let i = 0; i < n; i++) {
     const s = feet.support[i] ?? tracked[i] ?? null;
     if (s === null) continue;
@@ -964,59 +884,6 @@ export function stanceOf(feet: Feet, ankle: Record<Side, readonly Pt[]>, toleran
     }
     i = end + 1;
   }
-  type Row = { state: StanceState; side: Side; height: number; k: number | null; needed: number | null; over: boolean; left: number; lo: number };
-  const rows: Array<Row | null> = new Array<Row | null>(n).fill(null);
-  for (let i = 0; i < n; i++) {
-    const r = read[i];
-    if (r === null || r === undefined) continue;
-    const s: Side = r.side === 'r' ? 'l' : 'r';
-    const f = r.side;
-    const height = r.height;
-    const lo = lowerOf(lower, f, i);
-    if (r.state !== 'both') {
-      rows[i] = { state: r.state, side: f, height, k: null, needed: null, over: false, left: 0, lo };
-      continue;
-    }
-    const p = posed(i, f);
-    const floor = p.ankle[s][1];
-    const root = p.root[f][1];
-    const a = p.ankle[f][1];
-    const ok = root - a > 1e-9 && root - floor > 1e-9;
-    const needed = ok ? (root - floor) / (root - a) : null;
-    const k = needed === null ? 1 : Math.min(Math.max(needed, lo), STANCE_BOUNDS[1]);
-    const over = needed === null || needed < lo || needed > STANCE_BOUNDS[1];
-    const left = Math.abs(root - k * (root - a) - floor);
-    rows[i] = { state: 'both', side: f, height, k, needed, over, left, lo };
-    if (k !== 1) stretch[i] = { side: f, k };
-  }
-  const boundOf = (lo: number): { bound?: [number, number] } => (lo < STANCE_BOUNDS[0] ? { bound: [lo, STANCE_BOUNDS[1]] } : {});
-  const runs: StanceRun[] = [];
-  const over: StanceOver[] = [];
-  for (let i = 0; i < n; i++) {
-    const r = rows[i];
-    if (r === null) continue;
-    const last = runs[runs.length - 1];
-    if (last !== undefined && last.frames[1] === i - 1 && last.state === r.state && last.side === r.side) {
-      last.frames[1] = i;
-      last.maxHeight = Math.max(last.maxHeight, r.height);
-      if (last.maxDepth !== undefined) last.maxDepth = Math.max(last.maxDepth, -r.height);
-      if (last.k !== null && r.k !== null) last.k = { min: Math.min(last.k.min, r.k), max: Math.max(last.k.max, r.k) };
-    } else runs.push({ state: r.state, side: r.side, frames: [i, i], maxHeight: r.height, ...(r.state === 'below' ? { maxDepth: -r.height } : {}), k: r.k === null ? null : { min: r.k, max: r.k } });
-    if (!r.over) continue;
-    const o = over[over.length - 1];
-    if (o !== undefined && o.frames[1] === i - 1 && o.side === r.side) {
-      o.frames[1] = i;
-      const takes = o.needed !== null && (r.needed === null || Math.abs(r.needed - 1) > Math.abs(o.needed - 1));
-      o.needed = o.needed === null || r.needed === null ? null : takes ? r.needed : o.needed;
-      if (takes) {
-        delete o.bound;
-        Object.assign(o, boundOf(r.lo));
-      }
-      o.left = Math.max(o.left, r.left);
-    } else over.push({ side: r.side, frames: [i, i], needed: r.needed, left: r.left, ...boundOf(r.lo) });
-  }
-  for (const x of absorbed) runs.push(x);
-  runs.sort((a, b) => a.frames[0] - b.frames[0] || (a.absorbed === true ? 1 : 0) - (b.absorbed === true ? 1 : 0));
-  const range = rangeUsed(lower, rows.flatMap((r, i) => (r !== null && r.state === 'both' ? [{ side: r.side, frame: i }] : [])));
+  const { range, runs, over, stretch } = fitStance(read, posed, lower, absorbed);
   return { tolerance, release: STANCE_RELEASE, minSeconds: STANCE_MIN_SECONDS, bounds: STANCE_BOUNDS, ...(range === null ? {} : { range }), runs, over, stretch };
 }

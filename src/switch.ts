@@ -90,6 +90,7 @@ import type {
 } from './switch-types.ts';
 import { unaided, TURN_EPS, chainDistances, setDistances } from './switch-distance.ts';
 import { slotLayout } from './switch-layering.ts';
+import { bridgeSame, filterSwitchSpans } from './switch-spans.ts';
 import { switchRows, switchTracks } from './switch-tracks.ts';
 import { wrap } from './switch-angles.ts';
 import { boundMasks, runsOf, median } from './switch-report.ts';
@@ -271,99 +272,8 @@ export function selectSwitches(map: JointMap, targets: ReadonlyMap<string, reado
       nearestOn.set(a.name, pick.map((p) => p === a));
       droppedOn.set(a.name, Array.from({ length: n }, () => false));
     }
-    const bridgeSame = (arr: Array<AlternateSet | null>) => {
-      for (let i = 0; i < n;) {
-        const a = arr[i];
-        let j = i;
-        while (j + 1 < n && arr[j + 1] === a) j++;
-        const before = i > 0 ? arr[i - 1] : null;
-        const after = j + 1 < n ? arr[j + 1] : null;
-        if (before !== null && before !== undefined && before === after && a !== before) {
-          const gap = times[j + 1]! - times[i]!;
-          if (gap < opts.switchMin - 1e-9) for (let k = i; k <= j; k++) arr[k] = before;
-        }
-        i = j + 1;
-      }
-    };
-    // A gap shorter than the minimum span between two runs of one set is that set
-    // too: the base art flashing for a frame between them is the flicker the
-    // minimum span exists to prevent (measured on the dancer: one-frame breaks at
-    // a blurred frame inside a span of one set).
-    bridgeSame(pick);
-    // #180: hysteresis on leaving a set — bridge internal excursions that stay within
-    // tolerance + hyst (never exceeding tolerance + hyst for >= switchMin), then drop
-    // runs shorter than switchMin, then hold trailing shelves within tolerance + hyst.
-    const useHyst = (a: AlternateSet) =>
-      hyst > 0 && (opts.switchHysteresis !== undefined || (a.chains.length >= 2 && opts.shortInfo !== undefined));
-    if (hyst > 0) {
-      const allowedOn = (a: AlternateSet, k: number) => a.frames === null || a.frames.some(([f, l]) => k >= f && k <= l);
-      for (let i = 0; i < n;) {
-        const a = pick[i];
-        let j = i;
-        while (j + 1 < n && pick[j + 1] === a) j++;
-        const before = i > 0 ? pick[i - 1] : null;
-        const after = j + 1 < n ? pick[j + 1] : null;
-        if (a === null && before !== null && before !== undefined && before === after && useHyst(before)) {
-          const ds = distances.get(before.name)!;
-          let leftLong = false;
-          for (let k = i; k <= j;) {
-            if (!allowedOn(before, k) || ds[k]! > opts.switchTolerance + hyst) {
-              let m = k;
-              while (m + 1 <= j && (!allowedOn(before, m + 1) || ds[m + 1]! > opts.switchTolerance + hyst)) m++;
-              const to = m + 1 < n ? times[m + 1]! : duration;
-              if (!allowedOn(before, k) || to - times[k]! >= opts.switchMin - 1e-9) {
-                leftLong = true;
-                break;
-              }
-              k = m + 1;
-            } else k++;
-          }
-          if (!leftLong) for (let k = i; k <= j; k++) pick[k] = before;
-        }
-        i = j + 1;
-      }
-    }
-    // A run shorter than the minimum span shows the base art.
-    for (let i = 0; i < n;) {
-      const a = pick[i];
-      let j = i;
-      while (j + 1 < n && pick[j + 1] === a) j++;
-      const to = j + 1 < n ? times[j + 1]! : duration;
-      if (a !== null && a !== undefined && to - times[i]! < opts.switchMin - 1e-9) {
-        const dropped = droppedOn.get(a.name)!;
-        for (let k = i; k <= j; k++) {
-          pick[k] = null;
-          dropped[k] = true;
-        }
-      }
-      i = j + 1;
-    }
-    if (hyst > 0) {
-      const allowedOn = (a: AlternateSet, k: number) => a.frames === null || a.frames.some(([f, l]) => k >= f && k <= l);
-      const anyWithinTol = (a: AlternateSet, k: number) => a.chains.some((cn) => (byChain.get(a.name)?.get(cn)?.[k] ?? Infinity) <= opts.switchTolerance);
-      const hasShortAt = (a: AlternateSet, k: number) =>
-        opts.shortInfo !== undefined &&
-        Object.keys(a.drawn).some((b) => (opts.shortInfo!.fractions.get(b)?.[k] ?? 1) < 0.60);
-      for (let i = 0; i < n;) {
-        const a = pick[i];
-        let j = i;
-        while (j + 1 < n && pick[j + 1] === a) j++;
-        if (a !== null && a !== undefined && useHyst(a)) {
-          const ds = distances.get(a.name)!;
-          let l = i;
-          while (l - 1 >= 0 && pick[l - 1] === null && allowedOn(a, l - 1) && ds[l - 1]! <= opts.switchTolerance + hyst && anyWithinTol(a, l - 1) && hasShortAt(a, l - 1)) l--;
-          let m = j;
-          while (m + 1 < n && pick[m + 1] === null && allowedOn(a, m + 1) && ds[m + 1]! <= opts.switchTolerance + hyst && anyWithinTol(a, m + 1)) m++;
-          if (i - l >= 1 || m - j >= 2 || (m - j === 1 && hasShortAt(a, j + 1))) {
-            for (let k = l; k < i; k++) pick[k] = a;
-            for (let k = j + 1; k <= m; k++) pick[k] = a;
-            j = m;
-          }
-        }
-        i = j + 1;
-      }
-      bridgeSame(pick);
-    }
+    const spanInputs = { n, times, duration, opts, hyst, distances, byChain, droppedOn };
+    filterSwitchSpans(pick, spanInputs);
     // #136: a short front-set window (< 2 × switchMin) between two behind-set windows is dropped.
     if (layer.torsoRank !== null) {
       let dropped = false;
@@ -387,7 +297,7 @@ export function selectSwitches(map: JointMap, targets: ReadonlyMap<string, reado
         }
         i = j + 1;
       }
-      if (dropped) bridgeSame(pick);
+      if (dropped) bridgeSame(pick, spanInputs);
     }
     // rig-c/pose#279: a dropped frame the set came back to (hysteresis, bridging) was not suppressed.
     for (const a of group) {

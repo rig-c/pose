@@ -43,13 +43,14 @@
  */
 import { readFileSync, writeFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
-import { poseRawAnimation, type CompiledDocument, type RawBone } from '@rig-c/core/core';
-import { isBody18, VIRTUAL } from '../src/joints.ts';
-import type { Body18 } from '../src/joints.ts';
-import { readMap, type Chain, type JointMap, type Rest } from '../src/map.ts';
-import { personTrack, readPoseSequence, type Joint } from '../src/pose.ts';
-import { isObject, parseJson, Problems, Refusal, typeName } from '../src/problems.ts';
+import { poseRawAnimation } from '@rig-c/core/core';
+import { readMap, type Chain } from '../src/map.ts';
+import { personTrack, readPoseSequence } from '../src/pose.ts';
+import { Problems, Refusal } from '../src/problems.ts';
 import { readBuild, restOf } from '../src/rigc.ts';
+import { dist, groupOfChain, groupsOfMesh, GROUPS, median, pointOn, referenceLength, rigSegment, tipOf, type Group, type Pt } from './moments-geometry.ts';
+import { overlappingMoments } from './moments-overlap.ts';
+import { readReport, readWholeBody } from './moments-inputs.ts';
 
 // --- the fixed criteria (v2) ---------------------------------------------
 
@@ -62,11 +63,8 @@ const HAND_SCORE = 0.5;
 const GAP = 2;
 const MIN_FRAMES = 3;
 
-type Pt = [number, number];
 type Reason = 'turn' | 'depth' | 'order' | 'hand' | 'fold';
 const REASONS: readonly Reason[] = ['turn', 'depth', 'order', 'hand', 'fold'];
-const GROUPS = ['torso/head', 'right arm', 'left arm', 'right leg', 'left leg'] as const;
-type Group = (typeof GROUPS)[number];
 const WHY: Record<Reason, string> = {
   turn: 'body rotation — the painting is one view of the body; a turned torso or pelvis needs another view, and bones only turn in the picture plane',
   depth: 'foreshortening — a bone keeps its length; a limb pointing toward or away from the camera is shorter in the picture, and the rig cannot shorten it',
@@ -100,162 +98,6 @@ function need(name: 'pose' | 'map' | 'build' | 'animation' | 'report' | 'out-md'
     process.exit(2);
   }
   return v;
-}
-
-interface ReportIn {
-  minScore: number;
-  scale: { factor: number; pose: number; rig: number };
-  folds: Array<{ slot: string; attachment: string; times: number[] }>;
-}
-
-function readReport(path: string): ReportIn {
-  const doc = parseJson(readFileSync(path, 'utf8'), path, 'REPORT_JSON');
-  const p = new Problems();
-  if (!isObject(doc) || doc.spec !== 'rig-pose-report/1') {
-    p.add('REPORT_SPEC', `${path} "spec" is ${isObject(doc) ? typeName(doc.spec) : typeName(doc)}; it must be "rig-pose-report/1" (rig-pose retarget --report)`);
-    p.throwIfAny();
-    throw new Error('unreachable');
-  }
-  const s = doc.scale;
-  if (!isObject(s) || typeof s.factor !== 'number' || typeof s.pose !== 'number' || typeof s.rig !== 'number') {
-    p.add('REPORT_SCALE', `${path} "scale" is ${typeName(s)}; it must be { factor, pose, rig } (the map must translate a bone)`);
-  }
-  const o = doc.options;
-  if (!isObject(o) || typeof o.minScore !== 'number') p.add('REPORT_OPTIONS', `${path} "options.minScore" is ${isObject(o) ? typeName(o.minScore) : '-'}; it must be a number`);
-  const folds: ReportIn['folds'] = [];
-  if (doc.folds !== null) {
-    if (!Array.isArray(doc.folds)) p.add('REPORT_FOLDS', `${path} "folds" is ${typeName(doc.folds)}; it must be an array or null`);
-    else {
-      doc.folds.forEach((m: unknown, i: number) => {
-        if (!isObject(m) || typeof m.slot !== 'string' || typeof m.attachment !== 'string' || !Array.isArray(m.times) || !m.times.every((t) => typeof t === 'number')) {
-          p.add('REPORT_FOLDS', `${path} folds[${i}] is ${typeName(m)}; it must be { slot, attachment, times: number[] }`);
-        } else folds.push({ slot: m.slot, attachment: m.attachment, times: m.times as number[] });
-      });
-    }
-  }
-  p.throwIfAny();
-  const sc = s as { factor: number; pose: number; rig: number };
-  return { minScore: (o as { minScore: number }).minScore, scale: { factor: sc.factor, pose: sc.pose, rig: sc.rig }, folds };
-}
-
-interface WholeBody {
-  frames: Array<Array<[number, number, number]>>;
-  note: string;
-}
-
-/** `coco-wholebody-133`: { spec, fps, width, height, frames: [{ t, points: 133 × [x, y, score] }] }, checked against the pose's times. */
-function readWholeBody(path: string, times: readonly number[]): WholeBody {
-  const doc = parseJson(readFileSync(path, 'utf8'), path, 'WHOLEBODY_JSON');
-  const p = new Problems();
-  if (!isObject(doc) || doc.spec !== 'coco-wholebody-133' || !Array.isArray(doc.frames)) {
-    p.add('WHOLEBODY_SHAPE', `${path} is not { spec: "coco-wholebody-133", frames: [...] }; its spec is ${isObject(doc) ? typeName(doc.spec) : typeName(doc)}`);
-    p.throwIfAny();
-    throw new Error('unreachable');
-  }
-  const raw = doc.frames as unknown[];
-  if (raw.length !== times.length) p.add('WHOLEBODY_FRAMES', `${path} has ${raw.length} frames; the pose has ${times.length}`);
-  const frames: WholeBody['frames'] = [];
-  raw.forEach((f, i) => {
-    const pts = isObject(f) ? f.points : undefined;
-    const t = isObject(f) ? f.t : undefined;
-    if (typeof t !== 'number' || (times[i] !== undefined && Math.abs(t - times[i]!) > 1e-3)) p.add('WHOLEBODY_TIME', `${path} frames[${i}] "t" is ${typeName(t)}; the pose's frame ${i} is at ${times[i]}s`);
-    if (!Array.isArray(pts) || pts.length !== 133 || !pts.every((q) => Array.isArray(q) && q.length === 3 && q.every((v) => typeof v === 'number' && Number.isFinite(v)))) {
-      p.add('WHOLEBODY_POINTS', `${path} frames[${i}] "points" is ${typeName(pts)}; it must be 133 [x, y, score] triples`);
-      return;
-    }
-    frames.push(pts as Array<[number, number, number]>);
-  });
-  p.throwIfAny();
-  return { frames, note: `${frames.length} frames × 133 [x, y, score] (picture px, y down); points 91–111 sit on body point 9 (left_wrist), 112–132 on point 10 (right_wrist) — COCO-WholeBody order, the subject's sides` };
-}
-
-// --- geometry --------------------------------------------------------------
-
-const dist = (a: Pt, b: Pt) => Math.hypot(b[0] - a[0], b[1] - a[1]);
-
-function pointOn(joints: Partial<Record<Body18, Joint>>, name: string, minScore: number): Pt | null {
-  if (isBody18(name)) {
-    const j = joints[name];
-    if (j === undefined || j.state === 'missing' || j.at === undefined) return null;
-    if (j.score !== undefined && j.score < minScore) return null;
-    return j.at;
-  }
-  const pair = VIRTUAL[name];
-  if (pair === undefined) return null;
-  const a = pointOn(joints, pair[0], minScore);
-  const b = pointOn(joints, pair[1], minScore);
-  return a === null || b === null ? null : [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
-}
-
-/** A mapped bone's segment on the rig: its `length` (aim "x") or origin → aim distance. */
-function rigSegment(rest: Rest, bone: string, aim: string): number {
-  const b = rest.get(bone)!;
-  if (aim === 'x') return b.length;
-  const a = rest.get(aim)!;
-  return Math.hypot(a.worldX - b.worldX, a.worldY - b.worldY);
-}
-
-function tipOf(bones: Map<string, RawBone>, rest: Rest, c: Chain): Pt {
-  const k = c.bones.length - 1;
-  const b = bones.get(c.bones[k]!)!;
-  const aim = c.aim[k]!;
-  if (aim !== 'x') {
-    const a = bones.get(aim)!;
-    return [a.worldX, a.worldY];
-  }
-  const len = rest.get(c.bones[k]!)!.length;
-  return [b.worldX + b.a * len, b.worldY + b.c * len];
-}
-
-function median(xs: readonly number[]): number {
-  const s = [...xs].sort((a, b) => a - b);
-  const m = s.length >> 1;
-  return s.length === 0 ? NaN : s.length % 2 === 1 ? s[m]! : (s[m - 1]! + s[m]!) / 2;
-}
-
-/** A chain's body part, by the joint it ends in. */
-function groupOfChain(c: Chain): Group {
-  const end = c.joints[c.joints.length - 1]!;
-  if (end === 'r_wrist') return 'right arm';
-  if (end === 'l_wrist') return 'left arm';
-  if (end === 'r_ankle') return 'right leg';
-  if (end === 'l_ankle') return 'left leg';
-  return 'torso/head';
-}
-
-/**
- * A mesh's body parts: the limb chains whose bones (or bones below them) weight
- * its vertices; torso/head only when no limb chain does — the trunk anchors
- * every limb mesh at its root, so its weight there does not name a part.
- */
-function groupsOfMesh(doc: CompiledDocument, map: JointMap, rest: Rest, slot: string, attachment: string): Group[] {
-  const owner = new Map<string, Group>();
-  for (const c of map.chains) for (const b of c.bones) owner.set(b, groupOfChain(c));
-  const groupOfBone = (bone: string): Group | null => {
-    for (let b: string | null = bone; b !== null; b = rest.get(b)?.parent ?? null) {
-      const g = owner.get(b);
-      if (g !== undefined) return g;
-    }
-    return null;
-  };
-  const bones = new Set<string>();
-  for (const skin of doc.skins) {
-    const geo = skin.attachments[slot]?.[attachment]?.geometry;
-    if (geo !== undefined && 'vertices' in geo && isObject(geo.vertices) && geo.vertices.weighted === true && Array.isArray(geo.vertices.bindings)) {
-      for (const v of geo.vertices.bindings as unknown[]) if (Array.isArray(v)) for (const x of v) if (isObject(x) && typeof x.bone === 'string') bones.add(x.bone);
-    }
-  }
-  if (bones.size === 0) {
-    const s = doc.slots.find((q) => q.name === slot);
-    if (s !== undefined) bones.add(s.bone);
-  }
-  const gs = new Set<Group>();
-  for (const b of bones) {
-    const g = groupOfBone(b);
-    if (g !== null && g !== 'torso/head') gs.add(g);
-  }
-  if (gs.size === 0) gs.add('torso/head');
-  return GROUPS.filter((g) => gs.has(g));
 }
 
 // --- the run ---------------------------------------------------------------
@@ -400,8 +242,8 @@ function main(): void {
         const pb = at(i, c.joints[k + 1]!);
         lens.push(pa === null || pb === null ? NaN : dist(pa, pb));
       }
-      const ok = lens.map((l, i) => [l, i] as const).filter(([l]) => !Number.isNaN(l)).sort((x, y) => x[0] - y[0] || x[1] - y[1]);
-      const ref = ok[(ok.length - 1) >> 1]!;
+      const ref = referenceLength(lens, bone, p);
+      if (ref === null) return;
       const group = groupOfChain(c);
       segments.push({
         chain: c,
@@ -417,6 +259,7 @@ function main(): void {
       });
     });
   }
+  p.throwIfAny();
   for (const s of segments) {
     s.ratio.forEach((r, i) => {
       if (Number.isNaN(r)) miss(`depth ${s.bone}`);
@@ -610,22 +453,7 @@ function main(): void {
   }
 
   // Combined: overlapping in time AND sharing a body part, transitively.
-  const parent = moments.map((_, i) => i);
-  const find = (i: number): number => (parent[i] === i ? i : (parent[i] = find(parent[i]!)));
-  for (let a = 0; a < moments.length; a++) {
-    for (let b = a + 1; b < moments.length; b++) {
-      const A = moments[a]!;
-      const B = moments[b]!;
-      if (A.from <= B.to && B.from <= A.to && A.groups.some((g) => B.groups.includes(g))) parent[find(b)] = find(a);
-    }
-  }
-  const comps = new Map<number, Moment[]>();
-  moments.forEach((m, i) => {
-    const r = find(i);
-    if (!comps.has(r)) comps.set(r, []);
-    comps.get(r)!.push(m);
-  });
-  const combined = [...comps.values()]
+  const combined = overlappingMoments(moments)
     .map((members) => {
       const ms = [...members].sort((a, b) => a.from - b.from || a.to - b.to || REASONS.indexOf(a.reason) - REASONS.indexOf(b.reason) || (a.part < b.part ? -1 : a.part > b.part ? 1 : 0));
       return { from: Math.min(...ms.map((m) => m.from)), to: Math.max(...ms.map((m) => m.to)), members: ms };
