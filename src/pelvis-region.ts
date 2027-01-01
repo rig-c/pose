@@ -12,6 +12,9 @@ export function pelvisRegion(plate: Plate, joints: Partial<Record<Body18, Joint>
   const rHip = pt('r_hip');
   const lHip = pt('l_hip');
   if (rHip === null || lHip === null) return { kind: 'no hips', why: `${rHip === null ? 'r_hip' : 'l_hip'} has no position on the frame; the hips place the reading` };
+  const badHip = !Number.isFinite(rHip[0]) || !Number.isFinite(rHip[1]) ? rHip
+    : !Number.isFinite(lHip[0]) || !Number.isFinite(lHip[1]) ? lHip : null;
+  if (badHip !== null) return { kind: 'no hips', why: `${badHip === rHip ? 'r_hip' : 'l_hip'} is at (${badHip[0]}, ${badHip[1]}); the hips need finite pixel coordinates` };
   const span = Math.hypot(lHip[0] - rHip[0], lHip[1] - rHip[1]);
   const x0 = Math.round(Math.min(rHip[0], lHip[0]));
   const x1 = Math.round(Math.max(rHip[0], lHip[0]));

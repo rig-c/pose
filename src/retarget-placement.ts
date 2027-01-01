@@ -1,4 +1,4 @@
-import { type Chain, descends, partBone, pointParts, rigPoint } from './map.ts';
+import { descends, partBone, pointParts, rigPoint } from './map.ts';
 import { RANGE_GAP } from './retarget-alternates.ts';
 import { DEG, pictureAngle, r6 } from './retarget-geometry.ts';
 import { HEAD_ANCHOR_FRAME, type GestureSolvers } from './retarget-gestures.ts';
@@ -10,9 +10,10 @@ import type { Pt } from './retarget-types.ts';
 import type { WorldPose } from './retarget-world.ts';
 import {
   type ArtRange, type Switch, clampArt, isRaised, measureArt,
-  overflow, RAISED_WRIST_EYES, RANGE_SLACK, reachLimit, runsOf, twoBone, type Switches,
+  overflow, RANGE_SLACK, reachLimit, runsOf, twoBone, type Switches,
 } from './switch.ts';
 import { wristReport, type WristJob } from './retarget-wrist-report.ts';
+import { headPlacementTest, placeSymmetricWrists } from './retarget-placement-gestures.ts';
 
 /**
  * --raised-by-head (#62): a held upper arm whose re-aimed forearm leaves the
@@ -53,50 +54,7 @@ export function placeWrists(
       const b = posedPoint(an.points[1], i);
       return { centre: [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], dist: Math.hypot(b[0] - a[0], b[1] - a[1]) };
     };
-    const isChainHeadPlaced = (set: (typeof map.alternates)[number], c: Chain, drawn: number | undefined): boolean => {
-      if (headOk === null) return false;
-      if (set.anchor?.includes(c.name) === true) return true;
-      const wJoint = c.joints[c.joints.length - 1];
-      const ea = set.pose[headOk.joints[0]];
-      const eb = set.pose[headOk.joints[1]];
-      const wr = wJoint !== undefined ? set.pose[wJoint] : undefined;
-      if (ea !== undefined && eb !== undefined && wr !== undefined) {
-        const ed = Math.hypot(eb[0] - ea[0], eb[1] - ea[1]);
-        if (ed > 1e-6) {
-          const hc: Pt = [(ea[0] + eb[0]) / 2, (ea[1] + eb[1]) / 2];
-          return Math.hypot(wr[0] - hc[0], wr[1] - hc[1]) <= RAISED_WRIST_EYES * ed;
-        }
-      }
-      if (c.bones.length === 2 && !c.reach && !c.aim.some((x) => x.includes('>')) && c.joints.length >= 3) {
-        const ha0 = rigPoint(rest, headOk.points[0]);
-        const hb0 = rigPoint(rest, headOk.points[1]);
-        const S0 = rigPoint(rest, c.bones[0]!);
-        const E0 = rigPoint(rest, c.bones[1]!);
-        const wSpec = c.aim[1] === 'x' ? `${c.bones[1]!}:tip` : c.aim[1]!;
-        const W0 = rigPoint(rest, wSpec);
-        const p0 = set.pose[c.joints[0]!];
-        const p1 = set.pose[c.joints[1]!];
-        const p2 = set.pose[c.joints[2]!];
-        if (ha0 !== null && hb0 !== null && S0 !== null && E0 !== null && W0 !== null && p0 !== undefined && p1 !== undefined && p2 !== undefined) {
-          const rigEye0 = Math.hypot(hb0[0] - ha0[0], hb0[1] - ha0[1]);
-          const l0 = Math.hypot(E0[0] - S0[0], E0[1] - S0[1]);
-          const l1 = Math.hypot(W0[0] - E0[0], W0[1] - E0[1]);
-          if (rigEye0 > 1e-6) {
-            if (l0 / rigEye0 > 3.5) return drawn !== undefined && isRaised(drawn);
-            const H0: Pt = [(ha0[0] + hb0[0]) / 2, (ha0[1] + hb0[1]) / 2];
-            const k0 = pictureAngle(p0, p1) / DEG;
-            const k1 = pictureAngle(p1, p2) / DEG;
-            const Wx = S0[0] + l0 * Math.cos(k0) + l1 * Math.cos(k1);
-            const Wy = S0[1] + l0 * Math.sin(k0) + l1 * Math.sin(k1);
-            return (
-              Math.hypot(Wx - H0[0], Wy - H0[1]) <= RAISED_WRIST_EYES * rigEye0 ||
-              (Math.abs(Wy - H0[1]) <= RAISED_WRIST_EYES * rigEye0 && Math.hypot(Wx - S0[0], Wy - S0[1]) <= RAISED_WRIST_EYES * rigEye0)
-            );
-          }
-        }
-      }
-      return drawn !== undefined && isRaised(drawn);
-    };
+    const isChainHeadPlaced = headPlacementTest(headOk, rest);
     for (const s of sw.switches) {
       const set = map.alternates.find((a) => a.name === s.set)!;
       const art: ArtRange[] = [];
@@ -172,6 +130,10 @@ export function placeWrists(
         for (let i = s.frames[0]; i <= s.frames[1]; i++) span.push(i);
         const refEye = median(span.map((i) => Math.hypot(rb[i]![0] - ra[i]![0], rb[i]![1] - ra[i]![1])));
         const rigEye = median(span.map((i) => pairOn(anchor, i).dist));
+        if (!Number.isFinite(refEye) || !Number.isFinite(rigEye)) {
+          p.add(up ? 'RAISED_EYES' : 'PLACE_HIPS', `${label}: over frames ${s.frames[0]}–${s.frames[1]} the median ${up ? 'eye distance' : 'hip width'} is ${refEye}px in the reference and ${rigEye} units on the rig; both must be finite`);
+          continue;
+        }
         if (!(refEye > 1e-9) || !(rigEye > 1e-9)) {
           if (up) p.add('RAISED_EYES', `${label}: over frames ${s.frames[0]}–${s.frames[1]} the median eye distance is ${refEye > 1e-9 ? `${rigEye} units on the rig (points "${anchor.points[0]}", "${anchor.points[1]}")` : `${refEye}px in the reference (${anchor.joints[0]}, ${anchor.joints[1]})`}; an eye distance of 0 is no unit`);
           else p.add('PLACE_HIPS', `${label}: over frames ${s.frames[0]}–${s.frames[1]} the median hip width is ${refEye > 1e-9 ? `${rigEye} units on the rig (points "${anchor.points[0]}", "${anchor.points[1]}")` : `${refEye}px in the reference (${anchor.joints[0]}, ${anchor.joints[1]})`}; a hip width of 0 is no unit`);
@@ -353,22 +315,7 @@ export function placeWrists(
         }
         raisedJobs.push(job);
       }
-      if (set.symmetric === true) {
-        for (let i = s.frames[0]; i <= s.frames[1]; i++) {
-          const sym = solveSymmetricFrame(set, i);
-          if (sym === null) continue;
-          const k = i - s.frames[0];
-          for (const job of raisedJobs) {
-            if (job.sw !== s) continue;
-            const w = job.chain.name === sym.cR.name ? sym.wR : job.chain.name === sym.cL.name ? sym.wL : null;
-            if (w !== null && k >= 0 && k < job.placed.length) {
-              job.placed[k] = [(w[0] - sym.hc[0]) / job.rigEye, (w[1] - sym.hc[1]) / job.rigEye];
-              job.upperHeld = [];
-              job.short = [];
-            }
-          }
-        }
-      }
+      if (set.symmetric === true) placeSymmetricWrists(set, s, raisedJobs, solveSymmetricFrame);
       art.sort((x, y) => x.frames[0] - y.frames[0]);
       if (art.length > 0) raisedArt.push({ sw: s, entries: art });
     }

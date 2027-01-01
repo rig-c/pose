@@ -40,9 +40,9 @@ export function readRunInputs(a: RetargetArgs) {
   const rigSnapshot = readReportInput(input.rig);
   const base = baseMotionOf(input);
   const animations = base.animations as Record<string, unknown>;
-  if (a.name in animations) throw new Refusal([{ code: 'MOTION_NAME_FREE', text: `the rig's motion spec already has an animation "${a.name}" (it has ${Object.keys(animations).join(', ')}); name this one with --name` }]);
+  if (Object.hasOwn(animations, a.name)) throw new Refusal([{ code: 'MOTION_NAME_FREE', text: `the rig's motion spec already has an animation "${a.name}" (it has ${Object.keys(animations).join(', ')}); name this one with --name` }]);
   const idleName = a.idle ?? 'idle';
-  if (!(idleName in animations) && (a.idle !== undefined || a.carryIdle === true)) {
+  if (!Object.hasOwn(animations, idleName) && (a.idle !== undefined || a.carryIdle === true)) {
     throw new Refusal([{ code: 'IDLE_NAME', text: `${a.idle !== undefined ? `--idle "${idleName}"` : '--carry-idle reads the animation "idle", and'} the rig's motion spec ${input.motion === null ? '— there is none, so it has no animations' : `${input.motion} has no animation "${idleName}" (it has ${Object.keys(animations).join(', ') || 'none'})`}; name the rig's idle with --idle` }]);
   }
   // #216: the neighbour pairs, read before any work so a bad --parts is refused first.

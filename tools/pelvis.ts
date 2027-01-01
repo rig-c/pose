@@ -33,13 +33,15 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { readModel } from '@rig-c/core/core';
-import { Plate, type RGBA } from '@rig-c/core/plate';
+import { plotPaths } from './pelvis-plot.ts';
 import type { Body18 } from '../src/joints.ts';
 import { figureScaleOf, plantHip, type Feet, type Side } from '../src/legs.ts';
 import { readMap, pointAt } from '../src/map.ts';
 import { personTrack, readPoseSequence, TRAVEL_IN_PLACE } from '../src/pose.ts';
 import { pointOn } from '../src/retarget.ts';
 import { poseFrames } from '../src/verify.ts';
+import { measureBands, median } from './pelvis-bands.ts';
+import { checkFeetSpans, minScoreOf, readMeasurementInput, windowsOf } from './measurement-inputs.ts';
 
 type Pt = [number, number];
 const args = process.argv.slice(2);
@@ -69,10 +71,10 @@ const report = JSON.parse(readFileSync(flag('report'), 'utf8')) as {
     tracked?: Array<{ side: Side; frames: [number, number] }>;
   } | null;
 };
-const windows = flag('windows').split(',').map((w) => w.split('-').map(Number) as [number, number]);
+const windowArg = flag('windows');
 const cameraPath = args.includes('--camera') ? flag('camera') : null;
 const name = flag('name', 'dance');
-const minScore = Number(flag('min-score', '0.3'));
+const minScore = readMeasurementInput('pelvis.ts', () => minScoreOf(flag('min-score', '0.3')));
 const out = args.includes('--out') ? flag('out') : null;
 const plot = args.includes('--plot') ? flag('plot') : null;
 
@@ -81,6 +83,10 @@ const frames = personTrack(seq, undefined, posePath);
 const t0 = seq.frames[0]!.t;
 const times = seq.frames.map((f) => Math.round((f.t - t0) * 1e6) / 1e6);
 const n = frames.length;
+const windows = readMeasurementInput('pelvis.ts', () => {
+  checkFeetSpans(report.feet, n);
+  return windowsOf(windowArg, n);
+});
 const doc = readModel(readFileSync(join(build, 'skeleton.model.json'), 'utf8'), join(build, 'skeleton.model.json'));
 const posed = poseFrames(doc, name, times);
 const lengths = new Map(doc.bones.map((b) => [b.name, b.length ?? 0]));
@@ -125,11 +131,6 @@ const readCameraScale = (file: string): number[] => {
 };
 const camS: number[] | null = cameraPath !== null ? readCameraScale(cameraPath) : null;
 
-const median = (xs: number[]): number => {
-  const s = xs.filter(Number.isFinite).sort((a, b) => a - b);
-  const m = s.length >> 1;
-  return s.length % 2 === 1 ? s[m]! : (s[m - 1]! + s[m]!) / 2;
-};
 const at = (i: number, j: string): Pt | null => {
   const v = pointOn(frames[i]!, j as Body18, minScore);
   return typeof v === 'string' ? null : v;
@@ -283,67 +284,8 @@ const refHip: Array<Pt | null> = (() => {
   });
 })();
 
-const range = (xs: number[]): number => Math.max(...xs) - Math.min(...xs);
-const jump = new Set<number>();
-for (const [a, b] of report.feet?.jumps ?? []) for (let i = a; i <= b; i++) jump.add(i);
-
-interface Band {
-  window: [number, number];
-  vertical: { reference: number; rig: number; ratio: number; referenceHipWidths: number; rigHipWidths: number };
-  lateral: { reference: number; rig: number; ratio: number };
-  rebound: { minima: Array<{ frame: number; reference: number; rig: number; ratio: number }>; median: number | null };
-  feet: { plants: Array<{ side: string; frames: [number, number]; vertical: number; horizontal: number }>; worstVertical: number; worstHorizontal: number; lowest: number; lowestFrames: number };
-}
-const bands: Band[] = windows.map(([a, b]) => {
-  const idx = Array.from({ length: b - a + 1 }, (_, k) => a + k);
-  const ry = idx.flatMap((i) => (refHip[i] ? [refHip[i]![1]] : []));
-  const rx = idx.flatMap((i) => (refHip[i] ? [refHip[i]![0]] : []));
-  const gy = idx.map((i) => rigHip[i]![1]);
-  const gx = idx.map((i) => rigHip[i]![0]);
-  const vertical = { reference: range(ry) / refLeg, rig: range(gy) / rigLeg, ratio: 0, referenceHipWidths: range(ry) / refWidth, rigHipWidths: range(gy) / rigWidth };
-  vertical.ratio = vertical.rig / vertical.reference;
-  const lateral = { reference: range(rx) / refWidth, rig: range(gx) / rigWidth, ratio: 0 };
-  lateral.ratio = lateral.rig / lateral.reference;
-  // Heights: the reference's −y (picture y down), the rig's y (world y up), each in its own leg lengths.
-  const hRef = (i: number) => (refHip[i] ? -refHip[i]![1] / refLeg : NaN);
-  const hRig = (i: number) => rigHip[i]![1] / rigLeg;
-  const acc = (h: (i: number) => number, k: number) => (k - 1 >= 0 && k + 1 < n ? h(k + 1) - 2 * h(k) + h(k - 1) : NaN);
-  const minima: Band['rebound']['minima'] = [];
-  for (let i = a + 2; i <= b - 2; i++) {
-    const v = hRef(i);
-    if (!Number.isFinite(v)) continue;
-    let lowest = true;
-    for (let j = i - 2; j <= i + 2; j++) if (j !== i && (hRef(j) < v || (hRef(j) === v && j < i))) lowest = false;
-    if (!lowest) continue;
-    const peak = (h: (i: number) => number) => Math.max(...[-2, -1, 0, 1, 2].map((d) => acc(h, i + d)).filter(Number.isFinite));
-    const pr = peak(hRef);
-    const pg = peak(hRig);
-    minima.push({ frame: i, reference: pr, rig: pg, ratio: pg / pr });
-  }
-  const rebound = { minima, median: minima.length === 0 ? null : median(minima.map((m) => m.ratio)) };
-  const plants: Band['feet']['plants'] = [];
-  for (const s of report.feet?.supports ?? []) {
-    const lo = Math.max(a, s.frames[0]);
-    const hi = Math.min(b, s.frames[1]);
-    if (lo > hi) continue;
-    const pts = Array.from({ length: hi - lo + 1 }, (_, k) => tip(lo + k, s.side));
-    plants.push({ side: s.side, frames: [lo, hi], vertical: range(pts.map((p) => p[1])) / rigLegSide[s.side], horizontal: range(pts.map((p) => p[0])) / rigLegSide[s.side] });
-  }
-  const low = idx.filter((i) => !jump.has(i)).map((i) => Math.min(tip(i, 'r')[1], tip(i, 'l')[1]));
-  return {
-    window: [a, b],
-    vertical,
-    lateral,
-    rebound,
-    feet: {
-      plants,
-      worstVertical: Math.max(0, ...plants.map((p) => p.vertical)),
-      worstHorizontal: Math.max(0, ...plants.map((p) => p.horizontal)),
-      lowest: low.length === 0 ? NaN : range(low) / rigLeg,
-      lowestFrames: low.length,
-    },
-  };
-});
+const paths = { windows, refHip, rigHip, refWidth, rigWidth, refLeg, rigLeg };
+const bands = measureBands(paths, n, report.feet, rigLegSide, tip);
 
 const result = { build, options: report.options, reference: { hipWidth: refWidth, legLength: refLeg }, rig: { hipWidth: rigWidth, legLength: rigLeg, legLengthSide: rigLegSide }, bands };
 const f3 = (x: number | null) => (x === null || !Number.isFinite(x) ? '—' : x.toFixed(3));
@@ -358,48 +300,4 @@ for (const bd of bands) {
 }
 if (out !== null) writeFileSync(out, `${JSON.stringify(result, null, 2)}\n`);
 
-// The plot: per window, the height over time and the path, reference red, rig blue.
-if (plot !== null) {
-  const RED: RGBA = [214, 69, 65, 255];
-  const BLUE: RGBA = [52, 120, 214, 255];
-  const INK: RGBA = [30, 30, 30, 255];
-  const GRID: RGBA = [210, 210, 210, 255];
-  const W = 520;
-  const H = 300;
-  const G = 24;
-  const plate = new Plate(G + 2 * (W + G), G + windows.length * (H + 3 * G));
-  plate.rect(0, 0, plate.width, plate.height, [255, 255, 255, 255]);
-  windows.forEach(([a, b], row) => {
-    const y0 = G + row * (H + 3 * G) + 2 * G;
-    const idx = Array.from({ length: b - a + 1 }, (_, k) => a + k);
-    const centre = (xs: number[]) => {
-      const m = xs.reduce((s, x) => s + x, 0) / xs.length;
-      return xs.map((x) => x - m);
-    };
-    // Heights in leg lengths, each centred on its window mean.
-    const hr = centre(idx.map((i) => (refHip[i] ? -refHip[i]![1] / refLeg : NaN)));
-    const hg = centre(idx.map((i) => rigHip[i]![1] / rigLeg));
-    const xr = centre(idx.map((i) => (refHip[i] ? refHip[i]![0] / refWidth : NaN)));
-    const xg = centre(idx.map((i) => rigHip[i]![0] / rigWidth));
-    const hMax = Math.max(...hr.map(Math.abs), ...hg.map(Math.abs)) * 1.1;
-    const xMax = Math.max(...xr.map(Math.abs), ...xg.map(Math.abs)) * 1.1;
-    plate.text(`frames ${a}-${b}: hip height (leg lengths) over time`, G, y0 - 2 * G + 4, 1, INK);
-    plate.text('path: x (hip widths) vs height (leg lengths)', 2 * G + W, y0 - 2 * G + 4, 1, INK);
-    plate.text('red reference, blue rig', G, y0 - G + 4, 1, INK);
-    plate.frame(G, y0, W, H, 1, GRID);
-    plate.frame(2 * G + W, y0, W, H, 1, GRID);
-    plate.line(G, y0 + H / 2, G + W, y0 + H / 2, 1, GRID);
-    const tx = (k: number) => G + (k / (idx.length - 1)) * W;
-    const ty = (h: number) => y0 + H / 2 - (h / hMax) * (H / 2);
-    const px = (x: number) => 2 * G + W + W / 2 + (x / xMax) * (W / 2);
-    for (const [hs, xs, c] of [[hr, xr, RED], [hg, xg, BLUE]] as Array<[number[], number[], RGBA]>) {
-      for (let k = 1; k < idx.length; k++) {
-        if (!Number.isFinite(hs[k - 1]!) || !Number.isFinite(hs[k]!)) continue;
-        plate.line(tx(k - 1), ty(hs[k - 1]!), tx(k), ty(hs[k]!), 2, c);
-        plate.line(px(xs[k - 1]!), ty(hs[k - 1]!), px(xs[k]!), ty(hs[k]!), 2, c);
-      }
-    }
-    for (const m of bands[row]!.rebound.minima) plate.ring(tx(m.frame - a), ty(hr[m.frame - a]!), 4, 1, INK);
-  });
-  plate.writePng(plot);
-}
+if (plot !== null) plotPaths(plot, paths, bands);
