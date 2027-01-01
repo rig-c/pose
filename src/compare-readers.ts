@@ -49,13 +49,18 @@ export function readHands(text: string, where: string): HandScores {
         out.l.push(null);
         return;
       }
-      const mean = ([a, b]: readonly [number, number]) => {
+      const mean = (hand: keyof typeof HAND_POINTS): number | null => {
+        const [a, b] = HAND_POINTS[hand];
         let s = 0;
         for (let k = a; k <= b; k++) s += (pts[k] as number[])[2]!;
+        if (!Number.isFinite(s)) {
+          p.add('COMPARE_HANDS', `${fw} hand_${hand} points ${a}–${b} have score sum ${s}; the mean needs a finite sum`);
+          return null;
+        }
         return s / (b - a + 1);
       };
-      out.r.push(mean(HAND_POINTS.r));
-      out.l.push(mean(HAND_POINTS.l));
+      out.r.push(mean('r'));
+      out.l.push(mean('l'));
     });
   }
   p.throwIfAny();
@@ -135,7 +140,7 @@ export function readSpans(text: string, where: string): { frames: number; spans:
   }
   const d = doc as Record<string, unknown>;
   if (d.spec !== 'rig-pose-report/1') p.add('COMPARE_REPORT', `${where} "spec" is ${typeName(d.spec)}; --retarget-report reads "rig-pose-report/1" (rig-pose retarget --report)`);
-  if (!Number.isInteger(d.frames) || (d.frames as number) < 1) p.add('COMPARE_REPORT', `${where} "frames" is ${typeName(d.frames)}; a retarget report states its frame count`);
+  if (!Number.isSafeInteger(d.frames) || (d.frames as number) < 1) p.add('COMPARE_REPORT', `${where} "frames" is ${typeName(d.frames)}; a retarget report states its frame count as a positive safe integer`);
   const spans: Span[] = [];
   if (!Array.isArray(d.switches)) {
     p.add('COMPARE_REPORT', `${where} "switches" is ${typeName(d.switches)}; it must be the array the retarget wrote (empty when nothing switched)`);
@@ -154,9 +159,14 @@ export function readSpans(text: string, where: string): { frames: number; spans:
       spans.push({ set: s.set, chains: s.chains as string[], frames: [s.frames[0] as number, s.frames[1] as number] });
     });
   }
+  let scale: number | null = null;
+  if (d.scale !== undefined && d.scale !== null) {
+    const factor = isObject(d.scale) ? d.scale.factor : undefined;
+    if (typeof factor === 'number' && factor > 0 && Number.isFinite(factor)) scale = factor;
+    else p.add('COMPARE_REPORT', `${where} scale.factor is ${typeName(factor)} (scale is ${typeName(d.scale)}); expected a positive finite number when scale is supplied`);
+  }
   p.throwIfAny();
-  const sc = isObject(d.scale) && typeof d.scale.factor === 'number' && d.scale.factor > 0 && Number.isFinite(d.scale.factor) ? d.scale.factor : null;
-  return { frames: d.frames as number, spans, scale: sc };
+  return { frames: d.frames as number, spans, scale };
 }
 
 /** `--cloth-windows`: `t0-t1[,t0-t1…]` in seconds, named A, B, C… in the order given. */

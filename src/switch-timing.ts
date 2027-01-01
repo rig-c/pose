@@ -1,3 +1,4 @@
+import { Refusal } from './problems.ts';
 import { wrap } from './switch-angles.ts';
 import type { AlternateSet, JointMap } from './map.ts';
 import type { SwitchOptions, Move } from './switch-types.ts';
@@ -20,7 +21,15 @@ export function speeds(bones: readonly string[], targets: ReadonlyMap<string, re
     const lo = Math.max(0, k - 1);
     const hi = Math.min(n - 1, k + 1);
     let v = 0;
-    if (hi > lo) for (const b of bones) v = Math.max(v, Math.abs(wrap(targets.get(b)![hi]! - targets.get(b)![lo]!)) / (hi - lo));
+    if (hi > lo) for (const b of bones) {
+      const row = targets.get(b);
+      const from = row && Object.hasOwn(row, lo) ? row[lo] : undefined;
+      const to = row && Object.hasOwn(row, hi) ? row[hi] : undefined;
+      if (from === undefined || to === undefined || !Number.isFinite(from) || !Number.isFinite(to) || !Number.isFinite(to - from)) {
+        throw new Refusal([{ code: 'POSE_TARGET', text: `bone "${b}" speed on frame ${k} needs a finite difference between frames ${lo} (${from}°) and ${hi} (${to}°)` }]);
+      }
+      v = Math.max(v, Math.abs(wrap(to - from)) / (hi - lo));
+    }
     out.push(v);
   }
   return out;

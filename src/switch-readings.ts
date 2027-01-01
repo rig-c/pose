@@ -11,8 +11,8 @@ export function switchReadings(map: JointMap, targets: ReadonlyMap<string, reado
   const n = times.length;
   const problems = new Problems();
   for (let i = 0; i < n; i++) {
-    const t = times[i]!;
-    if (!Number.isFinite(r6(t)) || t < 0 || (i > 0 && t <= times[i - 1]!)) {
+    const t = Object.hasOwn(times, i) ? times[i] : undefined;
+    if (t === undefined || !Number.isFinite(r6(t)) || t < 0 || (i > 0 && t <= times[i - 1]!)) {
       problems.add('POSE_TIME', `switch frame ${i} has time ${t}s; key times must increase and stay finite at microsecond precision`);
       break;
     }
@@ -36,8 +36,9 @@ export function switchReadings(map: JointMap, targets: ReadonlyMap<string, reado
         checked.add(bone);
         const row = targets.get(bone);
         for (let i = 0; i < n; i++) {
-          if (!Number.isFinite(row?.[i])) {
-            problems.add('POSE_TARGET', `set "${a.name}" bone "${bone}" has target ${row?.[i]}° on frame ${i}; switching needs a finite angle per frame`);
+          const value = row && Object.hasOwn(row, i) ? row[i] : undefined;
+          if (!Number.isFinite(value)) {
+            problems.add('POSE_TARGET', `set "${a.name}" bone "${bone}" has target ${value}° on frame ${i}; switching needs a finite angle per frame`);
             break;
           }
         }

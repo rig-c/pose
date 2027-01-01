@@ -74,8 +74,10 @@ import { Refusal } from './problems.ts';
 import { frontalSupports, liftSignals } from './legs-support-signals.ts';
 import { groundSpeeds, stepSpeeds } from './legs-ankle-speed.ts';
 import { loweredRuns, sideRuns, stanceHeights } from './legs-support-runs.ts';
+import { checkSupportSamples } from './legs-support-checks.ts';
 import { closeHeights, cycleDrift } from './legs-loop.ts';
 import { fitStance } from './legs-stance-fit.ts';
+import { posedMatrixProblem } from './legs-path-checks.ts';
 import { childFrame, solveLegKeys } from './legs-path-solve.ts';
 import { figureProjection, scaleRatios, scaleReading, stanceLengths } from './legs-lengths.ts';
 import { applyDrift, floorShifts, plantInputs } from './legs-plant.ts';
@@ -130,7 +132,8 @@ export function posePath(rest: Rest, path: readonly string[], posing: (b: string
     if (top || p === null || !m.has(p)) {
       if (!top) return `bone "${b}" is on the path but its parent "${p}" is not`;
       const W = mul(mul(rot(pz?.turn ?? 0), W0), scaleX(s));
-      if (!W.every(Number.isFinite)) return `bone "${b}" has posed world matrix [${W}]; the leg path needs finite components`;
+      const problem = posedMatrixProblem(b, p, W, W0, s);
+      if (problem !== null) return problem;
       origin.set(b, [0, 0]);
       m.set(b, W);
       if (keyedScale !== null) scaledAbove.add(b);
@@ -154,7 +157,9 @@ export function posePath(rest: Rest, path: readonly string[], posing: (b: string
       W = noScale !== null ? poseNoScale(Wp, Wp0, W0, noScale, k, sk) : mul(mul(mul(Wp, rot(k)), L0), scaleX(sk));
       solved.set(b, keys);
     }
-    if (!W.every(Number.isFinite)) return `bone "${b}" has posed world matrix [${W}]; the leg path needs finite components`;
+    const xScale = pz !== null ? s : noScale !== null ? 1 : null;
+    const problem = posedMatrixProblem(b, p, W, W0, xScale);
+    if (problem !== null) return problem;
     m.set(b, W);
     if (under || keyedScale !== null) scaledAbove.add(b);
   }
@@ -164,6 +169,10 @@ export function posePath(rest: Rest, path: readonly string[], posing: (b: string
 /** One segment's scale per frame: picture length ÷ straight length (the larger of the two sides' 95th percentiles, #148, scaled per leg when setup leg lengths differ, #225), clamped; its asked scale without the clamp floor (#107); and the runs clamped with their asked values (#225). */
 export function legScaleOf(lengths: readonly number[], limits: [number, number], straight = percentile(lengths, STRAIGHT_PERCENTILE)): Omit<LegScale, 'chain' | 'bone' | 'joints'> {
   const ratio = scaleRatios(lengths, limits, straight);
+  const underflow = ratio.findIndex((r, i) => r === 0 && lengths[i]! > 0);
+  if (underflow >= 0) {
+    throw new Refusal([{ code: 'LEGS_MAP', text: `segment length ${lengths[underflow]}px divided by ${straight}px on frame ${underflow} gives 0 by underflow; scale needs a positive ratio for a positive length` }]);
+  }
   const scale = ratio.map((r) => Math.min(Math.max(r, limits[0]), limits[1]));
   return scaleReading(ratio, straight, limits, scale);
 }
@@ -191,9 +200,7 @@ export function legScaleOf(lengths: readonly number[], limits: [number, number],
  * (`frontalOf`); `signal` says which signal decided each frame.
  */
 export function supportsOf(ankle: Record<Side, readonly Pt[]>, hip: Record<Side, readonly Pt[]>, times: readonly number[], secondsOf: (run: [number, number]) => number, inPlace = false, lowerAnkle = false): Feet {
-  for (let i = 0; i < ankle.r.length; i++) {
-    if (!Number.isFinite(times[i])) throw new Refusal([{ code: 'POSE_TIME', text: `support frame ${i} has time ${times[i]}; the rolling floor needs a finite time per frame` }]);
-  }
+  checkSupportSamples(ankle, hip, times);
   return frontalOf(ankle, hip, heightSupportsOf(ankle, hip, times, secondsOf, inPlace, lowerAnkle));
 }
 
@@ -334,22 +341,6 @@ function chooseSupports(ankle: Record<Side, readonly Pt[]>, legLength: Feet['leg
 export function speedSignalOf(ankle: Record<Side, readonly Pt[]>, feet: Pick<Feet, 'legLength' | 'jumps'>): SpeedSignal {
   const n = ankle.r.length;
   const { jump, ground, withGround, mean, aloft } = groundSpeeds(ankle, feet, n);
-  // Percentile drops non-finite samples. Check the same non-jump steps as
-  // groundSpeeds, then the interpolated median, before classifying contact.
-  for (const s of SIDES) {
-    for (let i = 1; i < n; i++) {
-      if (jump[i] || jump[i - 1]) continue;
-      const from = ankle[s][i - 1]![1];
-      const to = ankle[s][i]![1];
-      const step = to - from;
-      if (!Number.isFinite(step)) {
-        throw new Refusal([{ code: 'LEGS_MAP', text: `ground step for side "${s}" into frame ${i} is ${step}px (${from} → ${to}); support needs finite vertical steps` }]);
-      }
-    }
-    if (!Number.isFinite(ground[s])) {
-      throw new Refusal([{ code: 'LEGS_MAP', text: `ground speed for side "${s}" is ${ground[s]}px per frame; support needs a finite median vertical step` }]);
-    }
-  }
   const down = (s: Side, i: number) => (withGround(s, i) || withGround(s, i + 1)) && !aloft(s, i);
   const contact: Contact[] = [];
   const contradict: number[] = [];
@@ -664,6 +655,10 @@ function placeHipPass({ track, held, tracked }: ReturnType<typeof plantInputs>, 
 export const FIGURE_SCALE_STEP = 0.01;
 
 export function figureScaleOf(raw: readonly number[], maxStep = FIGURE_SCALE_STEP): number[] {
+  const hole = raw.findIndex((_, i) => !Object.hasOwn(raw, i));
+  if (hole >= 0) {
+    throw new Refusal([{ code: 'LEGS_MAP', text: `figure height on frame ${hole} has no own sample; projection needs one height per frame` }]);
+  }
   return figureProjection(raw, maxStep);
 }
 
@@ -735,6 +730,11 @@ export const STANCE_MIN_SECONDS = 0.1;
 export function stanceOf(feet: Feet, ankle: Record<Side, readonly Pt[]>, tolerance: number, posed: (i: number, free?: Side) => StancePosed, secondsOf: (run: [number, number]) => number, lower?: StanceLower): Stance {
   const n = feet.support.length;
   const read = stanceHeights(feet, ankle, n);
+  read.forEach((r, i) => {
+    if (r !== null && !Number.isFinite(r.height)) {
+      throw new Refusal([{ code: 'LEGS_STRETCH', text: `free side "${r.side}" on frame ${i} has picture height ${r.height} leg lengths (leg length ${feet.legLength[r.side]}px); stance needs a finite height` }]);
+    }
+  });
   // Blocks of consecutive frames with one free side. Inside a block the state changes only when the
   // other state's condition (out of the stance: |h| past the tolerance; planted again: |h| under
   // STANCE_RELEASE of it) holds for STANCE_MIN_SECONDS; a shorter crossing with the current state on
