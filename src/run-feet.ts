@@ -1,9 +1,17 @@
 import { contactKeysLines } from './contacts.ts';
-import { FRONTAL_DISAGREE, legsOf, PLANT_SWITCH, STANCE_BOUNDS, STILL_SPEED } from './legs.ts';
-import type { BlendHold, Closure, Feet, Floor, FreeAnkleShift, LegScale, LegSegmentRatio, Lowered, Side, SupportScaleRun, SupportSignal } from './legs.ts';
+import { FRONTAL_DISAGREE, legsOf, PLANT_SWITCH, STILL_SPEED } from './legs.ts';
+import type { BlendHold, Closure, Feet, Floor, Lowered, Side, SupportSignal } from './legs.ts';
 import type { JointMap, Rest } from './map.ts';
 import { TRAVEL_IN_PLACE, type PoseSequence } from './pose.ts';
 import type { Retarget } from './retarget.ts';
+import { sortedMedian } from './measurement-math.ts';
+import { Problems } from './problems.ts';
+import { boundText, legRangeLine, segmentLine } from './run-feet-scale.ts';
+
+export {
+  boundText, legRangeLine, legScaleLine, legScaleNoClamp, pxPair, segmentLine,
+  shiftText, type StanceUnit, stanceUnitLine, supportScaleLine,
+} from './run-feet-scale.ts';
 
 export function describeFeet(r: Retarget, seq: PoseSequence, map: JointMap, rest: Rest, say: (line: string) => void) {
   if (r.pivot !== null) say(`  PIVOT  bone "${r.pivot.bone}"'s origin is ${r.pivot.distance.toFixed(2)} units (${r.pivot.hipWidths.toFixed(3)} hip widths) from its thigh roots' midpoint (${r.pivot.roots.join(' + ')}): dx ${r.pivot.offset[0].toFixed(2)}, dy ${r.pivot.offset[1].toFixed(2)}, at setup — the pivot every hip turn swings the legs about`);
@@ -14,16 +22,21 @@ export function describeFeet(r: Retarget, seq: PoseSequence, map: JointMap, rest
     for (const sg of r.segments) say(`  FEET   ${segmentLine(sg)}`);
     say(`  FEET   supports: ${f.supports.map((x) => `${x.side} ${span(x.frames)}`).join(', ') || 'none'}`);
     // rig-c/pose#303: with contact keys, their stride lines stand in for #280's (the keys decide the frames they cover).
-    const signal = f.signal === undefined ? [] : signalLines(f.signal, f.supports);
-    for (const l of f.contactKeys === undefined ? signal : [...signal.filter((x) => !x.startsWith('stride ')), ...contactKeysLines(f)]) say(`  FEET   ${l}`);
+    if (f.signal !== undefined) {
+      for (const l of signalLines(f.signal, f.contactKeys === undefined ? f.supports : [])) say(`  FEET   ${l}`);
+    }
+    if (f.contactKeys !== undefined) for (const l of contactKeysLines(f)) say(`  FEET   ${l}`);
     say(`  FEET   jumps (both ankles and mid_hip > 0.05 leg lengths above their rolling floor, ≥ 2 frames): ${f.jumps.map(span).join(', ') || 'none'}`);
     if (f.lowered !== undefined) say(`  FEET   ${loweredLine(f.lowered)}`);
     if (f.tracked !== undefined) say(`  FEET   tracked (the lower foot supports on the floor, following its scaled ankle track until still, rig-c/pose#119): ${f.tracked.map((x) => `${x.side} ${span(x.frames)}`).join(', ')}`);
     if (r.closure !== null) say(`  FEET   ${travelLine(r.closure)}`);
     else say(`  FEET   steps (the supporting ankle > 0.03 leg lengths a frame; re-planted after 2 frames < 0.01): ${f.steps.map((x) => `${x.side} ${span(x.frames)} → ${x.to === null ? 'the pose\'s travel' : `${x.to} supports`}, ${x.replant === null ? 'never re-planted' : `re-planted at ${x.replant}`}`).join('; ') || 'none'}`);
     if (r.floor !== null) {
-      const legBones = legBonesOf(map);
-      if (legBones !== null) say(`  FEET   ${floorLine(r.floor, setupLegs(rest, legBones))}`);
+      const legs = r.rigLeg ?? (() => {
+        const bones = legBonesOf(map);
+        return bones === null ? null : setupLegs(rest, bones);
+      })();
+      if (legs !== null) say(`  FEET   ${floorLine(r.floor, legs)}`);
     }
     if (r.blendHold !== null) for (const l of blendLines(r.blendHold, r.times)) say(`  FEET   ${l}`);
   }
@@ -55,11 +68,26 @@ export function setupLegs(rest: Rest, legs: { r: { root: string; ankle: string }
 export function floorLine(floor: Floor, leg: { r: number; l: number }): string {
   const span = (x: [number, number]) => (x[0] === x[1] ? `${x[0]}` : `${x[0]}–${x[1]}`);
   const sign = (v: number, d: number) => `${v < 0 ? '−' : '+'}${Math.abs(v).toFixed(d)}`;
-  const ss = floor.shifts.map((x) => x.shift);
-  const lo = Math.min(...ss);
-  const hi = Math.max(...ss);
-  const mean = (leg.r + leg.l) / 2;
-  return `floor: world y ${floor.y.toFixed(2)} (${floor.given ? 'given by --floor' : `the median of the ${floor.shifts.length} support span(s)' planted heights`}); each span's supporting ankle moved onto it, the hip and everything above with it — shift per span in units (leg lengths: the rig's at setup, thigh origin → ankle, r ${leg.r.toFixed(1)}, l ${leg.l.toFixed(1)} units): ${floor.shifts.map((x) => `${x.side} ${span(x.frames)} ${sign(x.shift, 2)} (${sign(x.shift / leg[x.side], 4)})`).join(', ')}; range ${sign(lo, 2)} … ${sign(hi, 2)} units = ${((hi - lo) / mean).toFixed(4)} leg lengths`;
+  const p = new Problems();
+  let lo = Infinity;
+  let hi = -Infinity;
+  const shifts = floor.shifts.map((x) => {
+    lo = Math.min(lo, x.shift);
+    hi = Math.max(hi, x.shift);
+    const length = leg[x.side];
+    const ratio = x.shift / length;
+    if (!(length > 0) || !Number.isFinite(length) || !Number.isFinite(ratio)) {
+      p.add('LEGS_MAP', `side "${x.side}" frames ${span(x.frames)} floor shift ${x.shift} over setup length ${length} gives ${ratio}; expected a finite ratio to a positive finite length`);
+    }
+    return `${x.side} ${span(x.frames)} ${sign(x.shift, 2)} (${sign(ratio, 4)})`;
+  });
+  const mean = sortedMedian([leg.r, leg.l]);
+  const range = Number.isFinite(hi - lo) ? (hi - lo) / mean : hi / mean - lo / mean;
+  if (!Number.isFinite(mean) || !Number.isFinite(range)) {
+    p.add('LEGS_MAP', `floor shifts ${lo} … ${hi} over mean setup leg length ${mean} give ${range}; expected a finite range in leg lengths`);
+  }
+  p.throwIfAny();
+  return `floor: world y ${floor.y.toFixed(2)} (${floor.given ? 'given by --floor' : `the median of the ${floor.shifts.length} support span(s)' planted heights`}); each span's supporting ankle moved onto it, the hip and everything above with it — shift per span in units (leg lengths: the rig's at setup, thigh origin → ankle, r ${leg.r.toFixed(1)}, l ${leg.l.toFixed(1)} units): ${shifts.join(', ')}; range ${sign(lo, 2)} … ${sign(hi, 2)} units = ${range.toFixed(4)} leg lengths`;
 }
 
 /**
@@ -158,103 +186,4 @@ export function blendLines(h: BlendHold, times: readonly number[]): string[] {
   if (h.range !== undefined) out.push(legRangeLine('supporting', h.range, h.bounds));
   for (const o of h.over) out.push(`past the bounds: supporting foot ${o.side} ${span(o.frames)} — ${o.needed === null ? 'its ankle is not below its leg\'s root, so no stretch reaches the floor' : `the floor needed k ${o.needed.toFixed(4)}, past ${boundText(o.bound ?? h.bounds)}; held at the bound`}, the foot left up to ${o.left.toFixed(2)} units from the floor`);
   return out;
-}
-
-/** The units the STANCE lines print against (rig-c/pose#237): FEET's leg length, the straight leg, and the rig's leg at setup. */
-export interface StanceUnit {
-  /** FEET's: each side's median picture length hip → ankle, px. */
-  legLength: Record<Side, number>;
-  /** Each side's 95th-percentile picture length hip → ankle, px. */
-  straight: Record<Side, number>;
-  /** Each side's rig leg at setup, thigh origin → ankle, world units. */
-  rigLeg: Record<Side, number> | null;
-}
-
-/** `v` leg lengths in each side's px: `r 10.5 / l 10.6 px`. */
-export function pxPair(v: number, legLength: Record<Side, number>): string {
-  return `r ${(v * legLength.r).toFixed(1)} / l ${(v * legLength.l).toFixed(1)} px`;
-}
-
-/** The STANCE unit line (rig-c/pose#237): --stance in FEET's leg length, in px and as a share of the straight leg LEG-SCALE's percentile reads. */
-export function stanceUnitLine(tolerance: number, u: StanceUnit): string {
-  const share = (s: Side) => (tolerance * u.legLength[s]) / u.straight[s];
-  return `unit: --stance ${tolerance} is in FEET's leg length (each side's median picture length hip → ankle, r ${u.legLength.r.toFixed(1)} / l ${u.legLength.l.toFixed(1)} px), not a straight length (a 95th percentile, as LEG-SCALE reads a segment's: the straight leg hip → ankle r ${u.straight.r.toFixed(1)} / l ${u.straight.l.toFixed(1)} px): ${tolerance} leg lengths = ${pxPair(tolerance, u.legLength)} = r ${share('r').toFixed(4)} / l ${share('l').toFixed(4)} of the straight leg`;
-}
-
-/** A free ankle's shift by the clamps, in its rig leg and in FEET's px: `up to 0.1500 leg lengths (22.6 px) above, up to … below`. */
-export function shiftText(m: FreeAnkleShift, unit: { legLength: Record<Side, number> | null; rigLeg: Record<Side, number> | null } | undefined, against: string): string {
-  const one = (x: { legLengths: number }, way: string) => `up to ${x.legLengths.toFixed(4)} leg lengths${unit?.legLength == null ? '' : ` (${(x.legLengths * unit.legLength[m.side]).toFixed(1)} px of FEET's)`} ${way}`;
-  const parts = [...(m.above === null ? [] : [one(m.above, `above ${against}`)]), ...(m.below === null ? [] : [one(m.below, `below ${against}`)])];
-  const leg = unit?.rigLeg == null ? '' : ` (leg lengths: the rig's ${m.side} leg at setup, thigh origin → ankle, ${unit.rigLeg[m.side].toFixed(1)} units)`;
-  return `${parts.length === 0 ? `by 0 leg lengths, at ${against}` : parts.join(' and ')}${leg}`;
-}
-
-/** The FEET segment line (rig-c/pose#237): a mapped leg segment's picture length ÷ straight, read with or without --leg-scale. */
-export function segmentLine(sg: LegSegmentRatio): string {
-  const head = `segment chain "${sg.chain}" bone "${sg.bone}" (${sg.joints[0]} → ${sg.joints[1]})`;
-  if (sg.straight === null || sg.ratio === null) return `${head}: picture length ÷ straight not measured — ${sg.why ?? 'no straight length'}`;
-  return `${head}: picture length ÷ straight length (${sg.straight.toFixed(1)}px, the one --leg-scale scales against) min ${sg.ratio.min.toFixed(4)} · median ${sg.ratio.median.toFixed(4)} · max ${sg.ratio.max.toFixed(4)} — the scale --leg-scale asks before its clamp, read with or without it`;
-}
-
-/** A bound as the lines print it: the default's figures as written, a derived lower bound to 4 places (#95). */
-export function boundText(b: readonly [number, number]): string {
-  return `[${b[0] === STANCE_BOUNDS[0] ? `${b[0]}` : b[0].toFixed(4)}, ${b[1]}]`;
-}
-
-/** The #95 line: where the picture folds a leg below the default lower bound, that fold is the frame's lower bound. */
-export function legRangeLine(which: 'free' | 'supporting', range: Partial<Record<'r' | 'l', number>>, bounds: readonly [number, number]): string {
-  const sides = (['r', 'l'] as const).filter((s) => range[s] !== undefined).map((s) => `${s} ${range[s]!.toFixed(4)}`);
-  return `bound from the leg's own range: on a frame where the picture folds the ${which} leg below ${bounds[0]} of its straight length (hip → ankle, its 95th percentile), the lower bound is that fold — lowest ${sides.join(', ')}; the upper stays ${bounds[1]}`;
-}
-
-/** A LEG-SCALE line: the segment, its straight length, its ratio's spread, and the frames clamped (with the asked value, #225). */
-export function legScaleLine(l: LegScale, times: readonly number[], legLength: Record<Side, number> | null = null, rigLeg: Record<Side, number> | null = null): string {
-  const span = (x: [number, number]) => (x[0] === x[1] ? `${x[0]}` : `${x[0]}–${x[1]}`);
-  const count = (rs: Array<[number, number]>) => rs.reduce((k, x) => k + x[1] - x[0] + 1, 0);
-  const val = (r: { min: number; max: number }) => (r.min.toFixed(3) === r.max.toFixed(3) ? r.min.toFixed(3) : `${r.min.toFixed(3)}–${r.max.toFixed(3)}`);
-  const askedOf = (x: [number, number], kind: 'low' | 'high'): string => {
-    const c = l.clamped?.find((r) => r.limit === kind && r.frames[0] === x[0] && r.frames[1] === x[1]);
-    if (c !== undefined) return `asked ${val(c.asked)}`;
-    const sub = l.asked.slice(x[0], x[1] + 1);
-    return sub.length === 0 ? '' : `asked ${val({ min: Math.min(...sub), max: Math.max(...sub) })}`;
-  };
-  const clamp = (rs: Array<[number, number]>, at: number, how: string, kind: 'low' | 'high') => {
-    if (rs.length === 0) return `none ${how} ${at}`;
-    const detail = rs.length === 1 ? ` (${askedOf(rs[0]!, kind)})` : ` (${rs.map((x) => `${span(x)}: ${askedOf(x, kind)}`).join(', ')})`;
-    return `${count(rs)} frame(s) ${how} ${at}, clamped (frames ${rs.map(span).join(', ')})${detail}`;
-  };
-  // #237: the straight length against FEET's leg length, the limits in px, and what the clamps did to a free ankle.
-  const side: Side = l.joints[0].startsWith('r_') ? 'r' : 'l';
-  const share = legLength === null ? '' : ` = ${(l.straight / legLength[side]).toFixed(3)} of FEET's leg length (median hip → ankle, ${side} ${legLength[side].toFixed(1)}px)`;
-  const limitsPx = `${(l.limits[0] * l.straight).toFixed(1)}–${(l.limits[1] * l.straight).toFixed(1)}px`;
-  const clampedFrames = count(l.low) + count(l.high);
-  const free = l.free !== undefined
-    ? `; its leg free (the other foot supporting) on ${l.free.count} of its ${clampedFrames} clamped frame(s) (frames ${l.free.frames.map(span).join(', ')}): the clamps on that leg left the free ankle ${shiftText(l.free, { legLength, rigLeg }, "the picture's (the leg at picture length ÷ straight)")}`
-    : clampedFrames > 0 && legLength !== null ? `; its leg free on none of its ${clampedFrames} clamped frame(s)` : '';
-  return `chain "${l.chain}" bone "${l.bone}" (${l.joints[0]} → ${l.joints[1]}): straight length ${l.straight.toFixed(1)}px (larger 95th percentile of ${times.length} frames, both legs)${share}; picture length ÷ straight ${l.ratio.min.toFixed(3)} … ${l.ratio.max.toFixed(3)} (median ${l.ratio.median.toFixed(3)}); scalex keyed in [${l.limits[0]}, ${l.limits[1]}] of the straight length (${limitsPx}): ${clamp(l.low, l.limits[0], 'under', 'low')}; ${clamp(l.high, l.limits[1], 'over', 'high')}${free}`;
-}
-
-/**
- * rig-c/pose#287: when `--leg-scale`'s range clamps no frame on any leg segment
- * (no run under the floor, none over the ceiling, no supporting frame scaled past
- * the floor), the clause naming the range and the picture's own spread across
- * every segment, so a reader learns the range never bound and what floor would.
- * Null when any frame was clamped, or with no segment scaled.
- */
-export function legScaleNoClamp(ls: readonly LegScale[]): string | null {
-  if (ls.length === 0 || ls.some((l) => l.low.length > 0 || l.high.length > 0 || (l.support ?? []).length > 0)) return null;
-  const [floor, ceiling] = ls[0]!.limits;
-  const min = Math.min(...ls.map((l) => l.ratio.min));
-  const max = Math.max(...ls.map((l) => l.ratio.max));
-  return `no frame clamped on any leg segment: the range [${floor}, ${ceiling}] holds the picture's whole spread, picture length ÷ straight ${min.toFixed(3)} … ${max.toFixed(3)} over the ${ls.length} segment(s), so each segment is scaled to the picture on every frame; a floor above ${min.toFixed(3)} would clamp`;
-}
-
-/** A LEG-SCALE past the floor (support) line (rig-c/pose#133): the supporting leg segment scaled below `--leg-scale`'s floor down to #95's bound. */
-export function supportScaleLine(l: LegScale, s: SupportScaleRun, times: readonly number[]): string {
-  const span = (x: [number, number]) => (x[0] === x[1] ? `frame ${x[0]} (t=${times[x[0]]!.toFixed(3)}s)` : `frames ${x[0]}–${x[1]} (t=${times[x[0]]!.toFixed(3)}–${times[x[1]]!.toFixed(3)}s)`);
-  const val = (r: { min: number; max: number }) => (r.min === r.max ? r.min.toFixed(4) : `${r.min.toFixed(4)}–${r.max.toFixed(4)}`);
-  if (s.clamped !== undefined) {
-    return `past the floor (support): chain "${l.chain}" bone "${l.bone}" (supporting foot ${s.side}) ${span(s.frames)} — asked ${val(s.asked)} under ${l.limits[0]}, clamped at the leg's own range ${s.clamped.bound.toFixed(4)} (#95), used ${val(s.used)}; hip rose by up to +${s.clamped.hipRise.toFixed(2)} units (never sinks)`;
-  }
-  return `past the floor (support): chain "${l.chain}" bone "${l.bone}" (supporting foot ${s.side}) ${span(s.frames)} — asked ${val(s.asked)} under ${l.limits[0]}, used ${val(s.used)} (within the leg's own range, #95; ankle stays on the floor)`;
 }

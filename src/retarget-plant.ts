@@ -1,34 +1,55 @@
 import {
   type BlendHold, type Closure, type Floor, type PathPose, type Posing, type Side, type Stance,
-  freeAnkleShiftOf, holdBlend, holdSupportingFloor, percentile, plantHip, posePath, scaleSupport, shiftOver,
-  SIDES, stanceOf, stanceRangeOf, STRAIGHT_PERCENTILE, tipOf, unshortenStanceShin,
+  holdBlend, holdSupportingFloor, plantHip, posePath, scaleSupport,
+  SIDES, stanceOf, stanceRangeOf, tipOf, unshortenStanceShin,
 } from './legs.ts';
-import type { Chain } from './map.ts';
 import { Refusal } from './problems.ts';
-import { r6 } from './retarget-geometry.ts';
+import { checkFeet, freeShifts, legLengths, legProblem, worldPoint } from './retarget-plant-measures.ts';
 import type { RetargetInput } from './retarget-input.ts';
 import type { LegMeasurements } from './retarget-legs.ts';
-import { r3 } from './retarget-readings.ts';
+import { checkMotion, translation } from './retarget-plant-translation.ts';
 import type { DirectTargets } from './retarget-targets.ts';
-import type { Pt, MotionKey, MotionTrack, Retarget } from './retarget-types.ts';
+import type { Pt, Retarget } from './retarget-types.ts';
 
 export function plantLegs(input: RetargetInput, direct: DirectTargets, measurements: LegMeasurements) {
-  const { rest, map, opts, t, series, n, keyTimes, secondsOf, p, travel, poseTravel, scale } = input;
+  const { rest, map, opts, t, series, n, secondsOf, p, travel, poseTravel, scale } = input;
   const { targets, restOf } = direct;
   const { legScaleOn, plantOn, inPlace, legs, feet, legPath, aimX, continuousScale, legScale, scales } = measurements;
+  checkMotion(input, plantOn);
+  checkFeet(measurements, n);
+  const { rigLeg, legStraight } = legLengths(input, measurements);
+  if (plantOn || legScaleOn) {
+    if (!legPath?.length || !legs || !('legs' in legs)) legProblem('planting or scaling needs a path for both mapped legs');
+    for (const side of SIDES) {
+      const { ankleBone } = legs.legs[side];
+      if (!legPath.includes(ankleBone)) legProblem(`ankle bone "${ankleBone}" is missing from the leg path`);
+    }
+  }
   let closure: Closure | null = null;
-  let openDrift: number | null = null;
   let stance: Stance | null = null;
   let floor: Floor | null = null;
   let blendHold: BlendHold | null = null;
-  const restTurn = (b: string, i: number): number => targets.get(b)![i]! - restOf.get(b)!;
+  const poseAt = (i: number, scaleOf: (bone: string) => number | null): PathPose => {
+    if (!legPath?.length) legProblem(`frame ${i} needs a nonempty leg path`);
+    const r = posePath(rest, legPath, (b): Posing | null => {
+      const angles = targets.get(b);
+      if (!angles) return null;
+      const target = angles[i]!;
+      return { turn: target - restOf.get(b)!, target, aimX: aimX.get(b)! };
+    }, scaleOf);
+    if (typeof r === 'string') throw new Refusal([{ code: 'LEGS_MAP', text: r }]);
+    return r;
+  };
   const askedScales = new Map<string, number[]>();
   for (const ls of legScale) askedScales.set(ls.bone, ls.asked);
   /** Every bone on the legs' path posed on frame i by the targets, with the given scale series read on frame `at` (#285; i by default). */
   const poseLegsWith = (i: number, sc: ReadonlyMap<string, number[]>, at = i): PathPose => {
-    const r = posePath(rest, legPath!, (b): Posing | null => (targets.has(b) ? { turn: restTurn(b, i), target: targets.get(b)![i]!, aimX: aimX.get(b)! } : null), (b) => sc.get(b)?.[at] ?? null);
-    if (typeof r === 'string') throw new Refusal([{ code: 'LEGS_MAP', text: r }]);
-    return r;
+    return poseAt(i, b => {
+      const values = sc.get(b);
+      if (values === undefined) return null;
+      if (!Number.isFinite(values[at])) legProblem(`bone "${b}" frame ${at} scale is ${values[at]}; need a finite scale`);
+      return values[at]!;
+    });
   };
   /** Every bone on the legs' path posed on frame i, by the targets as they stand. */
   const poseLegs = (i: number): PathPose => poseLegsWith(i, scales);
@@ -40,42 +61,52 @@ export function plantLegs(input: RetargetInput, direct: DirectTargets, measureme
       for (const b of [...Object.keys(a.turn), ...Object.keys(a.offsets)]) if (onPath.has(b)) p.add('LEGS_RANGE', `--plant-feet places the hip through bone "${b}", which set "${a.name}" turns or offsets; that would move the planted foot — drop it from the set or --plant-feet`);
     }
     p.throwIfAny();
+    if (!legs || !('legs' in legs) || !feet || !t || !scale || !legPath) legProblem('--plant-feet needs both mapped legs, their path, feet and a scaled translation');
+    const L = legs.legs;
+    const ankleBone = (s: Side) => L[s].ankleBone;
     // #107: the clamp floor holds the bone, not the hip; the plant places the hip from the scale the pose asked for.
     const offsets = Array.from({ length: n }, (_, i) => {
       const lp = poseLegsWith(i, askedScales);
-      return { r: tipOf(rest, lp, legs !== null && 'legs' in legs ? legs.legs.r.ankleBone : ''), l: tipOf(rest, lp, legs !== null && 'legs' in legs ? legs.legs.l.ankleBone : '') };
+      return { r: tipOf(rest, lp, ankleBone('r')), l: tipOf(rest, lp, ankleBone('l')) };
     });
-    const tb = rest.get(t!.bone)!;
+    const tb = rest.get(t.bone)!;
     // #85: every support span on one floor — the median of their planted heights, or --floor.
     // #92: in place, the supporting ankle's own picture x, scaled, is the track its anchor follows.
     // #119: a tracked support follows the lower ankle's own picture x, scaled, on the floor until it is still.
-    const track = (i: number, s: Side) => series.get(`${s}_ankle`)![i]![0] * scale!.factor;
+    const track = (i: number, s: Side) => {
+      const x = series.get(`${s}_ankle`)![i]![0] * scale.factor;
+      if (!Number.isFinite(x)) legProblem(`${s}_ankle frame ${i} tracks x ${x}; need a finite scaled coordinate`);
+      return x;
+    };
     const follow = inPlace ? track : undefined;
     // #285: past its span, an outgoing plant holds its ankle with the leg as the pose asked it on its last supporting frame.
-    const ankleBone = (s: Side) => (legs !== null && 'legs' in legs ? legs.legs[s].ankleBone : '');
     const held = legScaleOn ? (i: number, s: Side, at: number) => tipOf(rest, poseLegsWith(i, askedScales, at), ankleBone(s)) : undefined;
-    const planted = plantHip(feet!, (i, s) => offsets[i]![s], (i) => poseTravel[i]!, [tb.worldX, tb.worldY], opts.floor, follow, track, held);
+    const planted = plantHip(feet, (i, s) => offsets[i]![s], (i) => poseTravel[i]!, [tb.worldX, tb.worldY], opts.floor, follow, track, held);
     const hip = planted.hip;
     floor = planted.floor;
     closure = planted.closure;
+    if (floor && !Number.isFinite(floor.y)) legProblem(`bone "${t.bone}" has floor ${floor.y}; need a finite height`);
+    for (const x of floor?.shifts ?? []) {
+      if (!Number.isFinite(x.shift)) legProblem(`side "${x.side}" frames ${x.frames} need a finite floor shift; got ${x.shift}`);
+    }
+    if (closure && !Number.isFinite(closure.drift)) legProblem(`bone "${t.bone}" has drift ${closure.drift}; need finite loop travel`);
     // #425: a supported in-place walk keeps the source's vertical path. The
     // supporting leg is solved back onto the same floor below. Flights,
     // unscaled legs and clips whose scales already clamp keep the old path.
     const sourceHeight = inPlace && opts.gait === 'walk' && legScaleOn && floor !== null
-      && feet!.support.every((side) => side !== null)
+      && feet.support.every((side) => side !== null)
       && legScale.every((seg) => seg.low.length === 0 && seg.high.length === 0);
     if (sourceHeight) {
       const first = hip[0]![1];
       for (let i = 0; i < n; i++) hip[i]![1] = first + poseTravel[i]![1] - poseTravel[0]![1];
     }
-    const L = (legs as { legs: Record<Side, { chain: Chain; ankleBone: string }> }).legs;
     // #133: on a frame where the supporting leg asks under --leg-scale's floor, its scalex follows the asked
     // value down to #95's bound so the ankle stays on #85's floor; the free leg keeps the configured clamp.
     if (legScaleOn && feet !== null) {
       scaleSupport(legScale, scales, feet, L, hip, (i, s) => offsets[i]![s], (i, s) => tipOf(rest, poseLegs(i), L[s].ankleBone));
     }
     for (let i = 0; i < n; i++) travel[i] = [hip[i]![0] - tb.worldX, hip[i]![1] - tb.worldY];
-    const world = (i: number, v: Pt): Pt => [hip[i]![0] + v[0], hip[i]![1] + v[1]];
+    const world = (i: number, v: Pt): Pt => worldPoint(hip[i]!, v, t.bone, i);
     /** Both legs posed on frame i by the scales as they stand, world (y up): each chain's root and ankle. */
     const posedFeet = (i: number) => {
       const lp = poseLegs(i);
@@ -104,7 +135,7 @@ export function plantLegs(input: RetargetInput, direct: DirectTargets, measureme
     const ankleSeries = { r: series.get('r_ankle')!, l: series.get('l_ankle')! };
     const lower = stanceRangeOf(ankleSeries, { r: series.get('r_hip')!, l: series.get('l_hip')! }, inPlace, continuousScale);
     blendHold = holdBlend(planted.blends, n, posedFeet, lower);
-    const supportHold = sourceHeight ? holdSupportingFloor(feet!, floor!.y, posedFeet, lower) : blendHold;
+    const supportHold = sourceHeight ? holdSupportingFloor(feet, floor!.y, posedFeet, lower) : blendHold;
     if (sourceHeight) {
       for (const over of supportHold.over) p.add('LEGS_STRETCH', `source hip height, supporting ${over.side} leg frames ${over.frames[0]}–${over.frames[1]}: floor hold needs ${over.needed === null ? 'unavailable geometry' : `stretch ${over.needed}`} past the existing bounds; ${over.left} world units left to the floor`);
       p.throwIfAny();
@@ -120,7 +151,7 @@ export function plantLegs(input: RetargetInput, direct: DirectTargets, measureme
     // --stance (#60): with the hip placed, a free ankle within the tolerance of the floor has its leg
     // stretched (every bone of its chain's scalex, about the chain's root) until it reaches it.
     if (opts.stance !== undefined && opts.stance !== 'off') {
-      stance = stanceOf(feet!, ankleSeries, opts.stance, legScaleOn ? unshortenStanceShin(scales, L, posedFeet, lower) : posedFeet, secondsOf, lower);
+      stance = stanceOf(feet, ankleSeries, opts.stance, legScaleOn ? unshortenStanceShin(scales, L, posedFeet, lower) : posedFeet, secondsOf, lower);
       // The supporting leg (the blend's) and the free leg (the stance's) are different chains on a frame.
       for (let i = 0; i < n; i++) {
         const b = supportHold.stretch[i];
@@ -133,78 +164,11 @@ export function plantLegs(input: RetargetInput, direct: DirectTargets, measureme
   // #237: what the clamps did to a free ankle's height — read, nothing keyed changes. Each side's rig
   // leg at setup is the unit; the clamped frames of a free leg go on LEG-SCALE, and a lifted or below
   // STANCE run says the pose's height was kept only where no clamp moved it.
-  let rigLeg: Record<Side, number> | null = null;
-  if (legs !== null && 'legs' in legs) {
-    const L = legs.legs;
-    const of = (s: Side): number => {
-      const o = rest.get(L[s].chain.bones[0]!)!;
-      const e = rest.get(L[s].ankleBone)!;
-      return Math.hypot(e.worldX + e.a * e.length - o.worldX, e.worldY + e.c * e.length - o.worldY);
-    };
-    rigLeg = { r: of('r'), l: of('l') };
-  }
   if (legScaleOn && feet !== null && legPath !== null && rigLeg !== null && legs !== null && 'legs' in legs) {
     const L = legs.legs;
-    const F = feet;
-    const legUnit = rigLeg;
-    const trackedSide = new Array<Side | null>(n).fill(null);
-    for (const tr of F.tracked ?? []) for (let i = tr.frames[0]; i <= tr.frames[1]; i++) trackedSide[i] = tr.side;
-    const freeOf = (i: number): Side | null => {
-      const s = F.support[i] ?? trackedSide[i] ?? null;
-      return s === null ? null : s === 'r' ? 'l' : 'r';
-    };
-    const tipY = (i: number, side: Side, scaleOf: (b: string) => number | null): number => {
-      const r = posePath(rest, legPath!, (b): Posing | null => (targets.has(b) ? { turn: restTurn(b, i), target: targets.get(b)![i]!, aimX: aimX.get(b)! } : null), scaleOf);
-      if (typeof r === 'string') throw new Refusal([{ code: 'LEGS_MAP', text: r }]);
-      return tipOf(rest, r, L[side].ankleBone)[1];
-    };
-    const shift = freeAnkleShiftOf(n, legScale, freeOf, tipY);
-    for (const ls of legScale) {
-      const side: Side = ls.joints[0].startsWith('r_') ? 'r' : 'l';
-      const frames: number[] = [];
-      for (let i = 0; i < n; i++) if (ls.scale[i] !== ls.picture[i] && freeOf(i) === side) frames.push(i);
-      const free = shiftOver(side, frames, shift, legUnit[side]);
-      if (free !== null) ls.free = free;
-    }
-    for (const run of stance?.runs ?? []) {
-      if (run.state === 'both' || run.absorbed === true) continue;
-      const frames = Array.from({ length: run.frames[1] - run.frames[0] + 1 }, (_, k) => run.frames[0] + k);
-      const moved = shiftOver(run.side, frames, shift, legUnit[run.side]);
-      if (moved !== null) run.moved = moved;
-    }
+    freeShifts(n, feet, legScale, stance, rigLeg, (i, side, scaleOf) => tipOf(rest, poseAt(i, scaleOf), L[side].ankleBone)[1]);
   }
-  const legStraight: Record<Side, number> | null = feet === null ? null : (() => {
-    const out = {} as Record<Side, number>;
-    for (const s of SIDES) {
-      const h = series.get(`${s}_hip`)!;
-      out[s] = percentile(series.get(`${s}_ankle`)!.map((a, i) => Math.hypot(a[0] - h[i]![0], a[1] - h[i]![1])), STRAIGHT_PERCENTILE);
-    }
-    return out;
-  })();
-
-  let origin: Retarget['origin'] = null;
-  let translateTrack: MotionTrack | null = null;
-  if (t !== null && scale !== null) {
-    const bone = rest.get(t.bone)!;
-    const parent = bone.parent === null ? null : rest.get(bone.parent)!;
-    const keys: MotionKey[] = [];
-    const at: Pt[] = [];
-    for (let i = 0; i < n; i++) {
-      const [wx, wy] = travel[i]!;
-      let lx = wx;
-      let ly = wy;
-      if (parent !== null) {
-        const det = parent.a * parent.d - parent.b * parent.c;
-        lx = (parent.d * wx - parent.b * wy) / det;
-        ly = (-parent.c * wx + parent.a * wy) / det;
-      }
-      keys.push({ t: keyTimes[i]!, v: [r3(lx), r3(ly)] });
-      at.push([bone.worldX + wx, bone.worldY + wy]);
-    }
-    translateTrack = { bone: t.bone, property: 'translate', keys };
-    origin = { bone: t.bone, at };
-    if (inPlace && !plantOn && n > 0) openDrift = r6(travel[n - 1]![0] - travel[0]![0]);
-  }
+  const { translateTrack, origin, openDrift } = translation(input, inPlace && !plantOn);
   return { poseLegs, closure, openDrift, stance, floor, blendHold, rigLeg, legStraight, translateTrack, origin };
 }
 
@@ -220,13 +184,14 @@ export function finalLegPose(input: RetargetInput, measurements: LegMeasurements
   let ankles: Retarget['ankles'] = null;
   if (legPoses !== null && legs !== null && 'legs' in legs) {
     const L = legs.legs;
-    const topRest = rest.get(legTop!)!;
+    const topRest = rest.get(legTop!);
+    if (!topRest) legProblem(`leg path needs top bone "${legTop}" in the rest pose`);
     const at = { r: [] as Pt[], l: [] as Pt[] };
     legPoses.forEach((lp, i) => {
       const o: Pt = origin !== null && origin.bone === legTop ? origin.at[i]! : [topRest.worldX, topRest.worldY];
       for (const sd of SIDES) {
         const tip = tipOf(rest, lp, L[sd].ankleBone);
-        at[sd].push([o[0] + tip[0], o[1] + tip[1]]);
+        at[sd].push(worldPoint(o, tip, L[sd].ankleBone, i));
       }
     });
     ankles = { bones: { r: L.r.ankleBone, l: L.l.ankleBone }, at };
