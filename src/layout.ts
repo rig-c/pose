@@ -41,10 +41,12 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { runsOf, type Joints } from './layout-depth.ts';
+import type { Joints } from './layout-depth.ts';
 import { groupDepth } from './layout-group-depth.ts';
 import { layoutBones, resolvePlacement, segmentBone } from './layout-groups.ts';
-import type { LayoutTarget, LayoutPlacement, Layout, GroupOrder } from './layout-report.ts';
+import { groupFrames, holdPelvisOrder } from './layout-order-state.ts';
+import { readPlacement, targetText } from './layout-placement.ts';
+import type { LayoutPlacement, Layout, GroupOrder } from './layout-report.ts';
 import type { DrawOrderOffset, DrawOrderReading } from './draworder.ts';
 import type { JointMap, Rest } from './map.ts';
 import { DEPTH_SEGMENTS, type FrameDepth } from './pose.ts';
@@ -61,7 +63,6 @@ export const LAYOUT_FILE = 'layout.json';
 export const LAYOUT_SPEC = 'rig-parts-layout/1';
 
 const sha = (b: Uint8Array | string): string => createHash('sha256').update(b).digest('hex');
-const targetText = (t: LayoutTarget): string => ('limb' in t ? `limb "${t.limb}"` : `part "${t.part}"`);
 
 /**
  * The companion beside the rig, read and validated against the bytes this run reads; null when there is none.
@@ -107,19 +108,22 @@ export function readLayout(rig: string): Layout | null {
   if (setup === null) p.add('LAYOUT_SHAPE', `${path} "setup_slots" is ${typeName(d.setup_slots)}; it is the rig's slot names in setup order`);
   else if (!sameList(setup, rigSlots)) p.add('LAYOUT_SETUP', `${path} "setup_slots" (${setup.length}) is not ${rig}'s slots in order (${rigSlots.length}); first difference at index ${setup.findIndex((s, i) => s !== rigSlots[i])}`);
   const placements: LayoutPlacement[] = [];
+  const placementIndexes = new Map<string, number>();
   if (!Array.isArray(d.placements)) p.add('LAYOUT_SHAPE', `${path} "placements" is ${typeName(d.placements)}; it is an array`);
   else
     d.placements.forEach((x: unknown, i: number) => {
       const pw = `${path} placements[${i}]`;
       if (!isObject(x)) return p.add('LAYOUT_SHAPE', `${pw} is ${typeName(x)}; a placement is { limb, parts, before | after, slots, target_slots }`);
       refuseUnknownKeys(p, 'LAYOUT_SHAPE', pw, x, ['limb', 'parts', 'before', 'after', 'slots', 'target_slots']);
-      const target = (v: unknown): LayoutTarget | null => (isObject(v) && Object.keys(v).length === 1 && typeof (v.limb ?? v.part) === 'string' ? (typeof v.limb === 'string' ? { limb: v.limb } : { part: v.part as string }) : null);
-      const side = 'before' in x === 'after' in x ? null : 'before' in x ? 'before' : 'after';
-      const t = side === null ? null : target(x[side]);
-      if (typeof x.limb !== 'string' || !stringList(x.parts) || side === null || t === null || !stringList(x.slots) || !stringList(x.target_slots)) {
+      const placement = readPlacement(x);
+      if (placement === null) {
         return p.add('LAYOUT_SHAPE', `${pw} is ${JSON.stringify(x)}; a placement is { "limb", "parts": [...], exactly one of "before" / "after": { "limb" } | { "part" }, "slots": [...], "target_slots": [...] }`);
       }
-      placements.push({ limb: x.limb, parts: [...x.parts], [side]: t, slots: [...x.slots], target_slots: [...x.target_slots] });
+      const id = JSON.stringify([placement.limb, placement.parts]);
+      const first = placementIndexes.get(id);
+      if (first !== undefined) return p.add('LAYOUT_SHAPE', `${pw} repeats ${groupName(placement)} from placements[${first}]; each limb and ordered parts list must identify one placement for its map binding`);
+      placementIndexes.set(id, i);
+      placements.push(placement);
     });
   p.throwIfAny();
   return { path, sha256: sha(bytes), setup: setup!, placements };
@@ -227,20 +231,11 @@ export function keyGroups(legs: DrawOrderReading, resolved: readonly Resolved[],
     const { tie, z } = groupDepth(r, track, depth, problems);
     // Preserve adjacent chest semantics; only an explicit pelvis target holds undecided depths (#434).
     const chest = z.map((v): 'front' | 'back' | null => (v === null || tie === null ? null : v > 0 && v >= tie ? 'front' : 'back'));
-    const pass = (start: 'front' | 'back'): Array<'front' | 'back'> => {
-      let chosen = start;
-      return z.map((v) => {
-        if (v !== null && tie !== null && v !== 0 && Math.abs(v) >= tie) chosen = v > 0 ? 'front' : 'back';
-        return chosen;
-      });
-    };
-    const first = r.pelvis ? pass(r.group.setup === 'after' ? 'front' : 'back') : chest;
-    const state = r.pelvis && loop && first.length > 0 ? pass(first[first.length - 1]!) : first;
-    // Held missing depth is an order decision, never a measured front/back frame in the report.
-    const reported = state.map((s, f) => z[f] === null || tie === null ? null : s);
+    const state = r.pelvis ? holdPelvisOrder(z, tie, r.group.setup === 'after' ? 'front' : 'back', loop) : chest;
+    const { offsets, report } = groupFrames(r, state, z, tie);
     states.push(state);
-    perFrame.push(state.map((s) => (!r.group.keyed || r.pelvis || s === null ? [] : s === 'front' ? r.front : r.back)));
-    groups.push({ ...r.group, tie, front: runsOf(reported.map((s) => s === 'front')), back: runsOf(reported.map((s) => s === 'back')), frames: { front: reported.filter((s) => s === 'front').length, back: reported.filter((s) => s === 'back').length, unread: reported.filter((s) => s === null).length }, depthPx: z });
+    perFrame.push(offsets);
+    groups.push(report);
   }
   problems.throwIfAny();
   const keys = composeGroupKeys(legs, resolved, times, names, perFrame, states);
