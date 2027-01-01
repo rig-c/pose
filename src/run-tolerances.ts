@@ -62,14 +62,34 @@ export function supportFrames(supports: ReadonlyArray<{ side: 'r' | 'l'; frames:
 
 /** The drift line: the allowance on one frame, and what it lets a planted ankle slide between two. */
 export function ankleDriftLine(d: AnkleDrift): string {
-  const chainDeg = d.legTolerance;
-  const legs = (v: number) => (d.legLengths === null ? '' : ` = ${(d.legLengths * v / d.units).toPrecision(3)} leg lengths`);
-  const line = `ankle drift allowed: bone "${d.bone}" ${d.units.toPrecision(3)} units${legs(d.units)} on any one frame (plant ${d.plant.toPrecision(3)} + reduce ${d.reduce.toPrecision(3)}); between two frames up to ${(2 * d.units).toPrecision(3)} units${legs(2 * d.units)}`;
+  function finite(value: number, field: string, frames: 1 | 2 = 1): number {
+    const total = value * frames;
+    if (!Number.isFinite(total)) {
+      const found = frames === 2 ? `between two frames would be twice ${value}` : `is ${value}`;
+      throw new Refusal([{ code: 'POSE_REDUCE', text: `bone "${d.bone}" — ankle drift ${field} ${found}; --reduce requires a finite allowance` }]);
+    }
+    return total;
+  }
+  function figure(input: number, field: string, frames: 1 | 2 = 1): string {
+    const value = finite(input, field, frames);
+    const rounded = value.toPrecision(3);
+    // At the upper limit even rounding a finite value can produce 1.80e+308.
+    return Number.isFinite(Number(rounded)) ? rounded : String(value);
+  }
+  function allowance(row: Pick<AnkleDrift, 'units' | 'legLengths'>, frames: 1 | 2): string {
+    // Both readings already cover one frame. Scaling by units and dividing back can overflow or divide by zero.
+    const prefix = row === d.support ? 'on support in ' : 'in ';
+    const units = figure(row.units, prefix + 'units', frames);
+    const legs = row.legLengths === null ? '' : ` = ${figure(row.legLengths, prefix + 'leg lengths', frames)} leg lengths`;
+    return `${units} units${legs}`;
+  }
+  const chainDeg = d.legTolerance === undefined ? undefined : finite(d.legTolerance, 'leg tolerance in degrees');
+  const plant = figure(d.plant, 'plant tolerance');
+  const line = `ankle drift allowed: bone "${d.bone}" ${allowance(d, 1)} on any one frame (plant ${plant} + reduce ${figure(d.reduce, 'reduction allowance')}); between two frames up to ${allowance(d, 2)}`;
   if (d.support === undefined) return `${line} — ${chainDeg === undefined ? 'a tighter slide bar needs a smaller --reduce' : `its leg reduced within ${chainDeg}° (--reduce <deg>,<chain>=<deg>); a tighter slide bar needs a smaller one on its chain`}`;
   if (d.support === null) return `${line}; its side never supports, so --reduce-keep-planted keeps no frame of it`;
   const s = d.support;
-  const sLegs = (v: number) => (s.legLengths === null ? '' : ` = ${(s.legLengths * v / s.units).toPrecision(3)} leg lengths`);
-  return `${line} off its support frames; on them, kept dense (--reduce-keep-planted), ${s.units.toPrecision(3)} units${sLegs(s.units)} (plant ${d.plant.toPrecision(3)} + hip ${s.reduce.toPrecision(3)}), between two frames of a support span up to ${(2 * s.units).toPrecision(3)} units${sLegs(2 * s.units)}`;
+  return `${line} off its support frames; on them, kept dense (--reduce-keep-planted), ${allowance(s, 1)} (plant ${plant} + hip ${figure(s.reduce, 'support hip allowance')}), between two frames of a support span up to ${allowance(s, 2)}`;
 }
 
 /** rig-c/pose#283: the largest tolerance any bone from `ankle` up to the legs' top was reduced within. */
