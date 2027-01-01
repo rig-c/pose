@@ -68,7 +68,20 @@ export function withPelvis(seq: PoseSequence, person: string, tilt: ReadonlyArra
   const { frames } = seq;
   if (frames.length === 0) throw new Error('PELVIS_TRACK: got 0 frames, expected at least one');
   for (let i = 0; i < frames.length; i++) {
-    if (!Object.hasOwn(frames, i) || frames[i] == null) throw new Error(`PELVIS_TRACK: frame ${i} is missing, expected a sequence frame`);
+    const frame = frames[i];
+    if (!Object.hasOwn(frames, i) || frame == null) throw new Error(`PELVIS_TRACK: frame ${i} is missing, expected a sequence frame`);
+    if (!Object.hasOwn(frame, 't') || !Number.isFinite(frame.t) || frame.t < 0 || (i > 0 && frame.t <= frames[i - 1]!.t)) {
+      throw new Error(`PELVIS_TRACK: frame ${i} time is ${frame.t}, expected an explicit finite nonnegative time increasing with each frame`);
+    }
+    if (!Object.hasOwn(frame, 'people') || !Array.isArray(frame.people)) {
+      throw new Error(`PELVIS_TRACK: frame ${i} has no people array, expected an explicit list even when empty`);
+    }
+    // The track filters by id. A hole can disappear or select an inherited person.
+    for (const [j, q] of frame.people.entries()) {
+      if (!Object.hasOwn(frame.people, j) || q == null || !Object.hasOwn(q, 'id') || typeof q.id !== 'string' || q.id === '') {
+        throw new Error(`PELVIS_TRACK: frame ${i} people[${j}] needs an explicit person with a non-empty id`);
+      }
+    }
   }
   const result = attachTrack(seq, person, tilt, source);
   for (const [i, value] of tilt.entries()) {
@@ -89,6 +102,14 @@ function tiltOf(m: number, rHip: Pt, lHip: Pt): number {
 
 /** An in-frame midpoint alone cannot bound the area searched by a hip-width patch. */
 function readingRegion(plate: Plate, joints: Partial<Record<Body18, Joint>>) {
+  // pelvisRegion scans the border before fitting. Never sample past the pixel buffer.
+  const { width, height, data } = plate;
+  const bytes = width * height * 4;
+  if (!Object.hasOwn(plate, 'width') || !Object.hasOwn(plate, 'height') || !Object.hasOwn(plate, 'data')
+      || !Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0
+      || !Number.isSafeInteger(bytes) || !(data instanceof Uint8Array) || data.length !== bytes) {
+    return { kind: 'unreadable plate', why: `plate ${width}×${height} has ${data?.length ?? 'no'} bytes; expected its own positive integer dimensions and four RGBA bytes per pixel` };
+  }
   const region = pelvisRegion(plate, joints);
   const diagonal = Math.hypot(plate.width, plate.height);
   if (region.kind !== undefined) return region;

@@ -22,9 +22,14 @@ export function sortedJoints(j: Partial<Record<Body18, Joint>>): Partial<Record<
 /** A pose sequence as JSON text, in a fixed key order. */
 export function writePoseSequence(seq: PoseSequence): string {
   const round = (v: number, d: number) => Number(v.toFixed(d));
+  const roundTilt = (v: number) => {
+    const degrees = round(v, 3);
+    // Only rounding a valid tilt can move it onto the excluded end of (-180, 180].
+    return degrees === -180 && v > -180 ? 180 : degrees;
+  };
   const frames = seq.frames.map((f) => ({
     t: f.t,
-    ...(f.pelvisTilt !== undefined ? { pelvisTilt: f.pelvisTilt === null ? null : round(f.pelvisTilt, 3) } : {}),
+    ...(f.pelvisTilt !== undefined ? { pelvisTilt: f.pelvisTilt === null ? null : roundTilt(f.pelvisTilt) } : {}),
     // rig-c/pose#281: the segments in DEPTH_SEGMENTS' order, each { ratio, sign, source }.
     ...(f.depth !== undefined ? { depth: Object.fromEntries(DEPTH_SEGMENT_NAMES.filter((k) => f.depth![k] !== undefined).map((k) => [k, { ratio: round(f.depth![k]!.ratio, 3), sign: f.depth![k]!.sign, source: f.depth![k]!.source }])) } : {}),
     people: f.people.map((q) => ({
