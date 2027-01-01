@@ -78,23 +78,37 @@ function scene(
   }, slots);
 }
 
-test('finite controls keep prototype-named bones, held points and output bytes', () => {
+// Both frames of each control at f328061 have the same world angles. Compare
+// these unrounded solves numerically and keep the animation and reports byte-exact.
+const targetAngles = {
+  symmetric: [126.13048464753145, 30.8, 53.8695153532871, 149.2, 0],
+  support: [126, 23, 53.13010235415595, 156.80140948635176, 0],
+  anchor: [126, 23, 53.13010235415595, 156.80140948635176, 0],
+  hip: [-100.16370952688415, -12.456153580234677, -90, -90],
+};
+
+test('finite controls keep target angles, prototype-named bones, held points and output bytes', () => {
   expect(HEAD_ANCHOR_FRAME).toBe('head-local');
   expect(HELD_MISS).toBe(0.01);
   const outputs = (['symmetric', 'support', 'anchor', 'hip'] as const).map((mode) => {
     const result = scene(mode);
     expect(result.shown.get('__proto__')).toEqual(['gesture', 'gesture']);
-    expect(result.targets.get('constructor')?.every(Number.isFinite)).toBe(true);
-    expect(result.targets.get('__proto__')?.every(Number.isFinite)).toBe(true);
+    const bones = mode === 'hip' ? [...right.bones, 'hip_r', 'hip_l'] : [...right.bones, ...left.bones, 'head'];
+    expect([...result.targets.keys()]).toEqual(bones);
+    for (const [i, bone] of bones.entries()) {
+      const angles = result.targets.get(bone)!;
+      expect(angles).toHaveLength(2);
+      for (const angle of angles) expect(angle).toBeCloseTo(targetAngles[mode][i]!, 9);
+    }
     if (mode === 'hip') expect(result.byHip[0]?.reference).toEqual([[-0.25, 0], [-0.25, 0]]);
     else {
       expect(result.holds.some((hold) => hold.point === 'l_wrist')).toBe(true);
       expect(Object.keys(result.switches[0]!.artTurn)).toContain('__proto__');
     }
-    return [result.animation, result.switches, result.artRange, result.raised, result.byHip, [...result.targets]];
+    return [result.animation, result.switches, result.artRange, result.raised, result.byHip];
   });
   const sha = createHash('sha256').update(JSON.stringify(outputs)).digest('hex');
-  expect(sha).toBe('1e916a454c9634e0eb38b22db621c6b9e72a7f159ce0b04243706c4b63f840e7');
+  expect(sha).toBe('dbe1a9b4a2c2ccfbfa1b83500ee89cccc12c99ac7b83ad56cc10686e453fc151');
 });
 
 test('symmetric setup names a collapsed link', () => {
