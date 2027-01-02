@@ -5,6 +5,9 @@ import { Refusal, Problems } from './problems.ts';
 const MAX_CLOTH_STEPS = 2 ** 32 - 2;
 
 export function clothStepCount(duration: number, fps: number, animation: string, where: string): number {
+  if (!Number.isFinite(duration) || duration < 0) {
+    throw new Refusal([{ code: 'CLOTH_STEP', text: `${where}, animation "${animation}": duration is ${duration}s; required a non-negative finite duration` }]);
+  }
   const dt = 1 / fps;
   const count = duration === 0 ? 0 : Math.max(1, Math.round(duration * fps));
   if (!(dt > 0 && Number.isFinite(physicsClockStep(dt))) || !Number.isFinite(count) || count > MAX_CLOTH_STEPS) {

@@ -36,8 +36,12 @@ function clipTriBand(a: Pt, b: Pt, c: Pt, yMid: number, half: 'lower' | 'upper',
       if (!Number.isFinite(dy)) {
         throw new Refusal([{ code: 'CLOTH_GEOMETRY', text: `${where}: triangle ${triangle} edge ${k} height difference is ${dy}; required a finite crossing` }]);
       }
+      const dx = q[0] - p[0];
+      if (!Number.isFinite(dx)) {
+        throw new Refusal([{ code: 'CLOTH_GEOMETRY', text: `${where}: triangle ${triangle} edge ${k} width difference is ${dx}; required a finite crossing` }]);
+      }
       const u = (yMid - p[1]) / dy;
-      out.push([p[0] + u * (q[0] - p[0]), yMid]);
+      out.push([p[0] + u * dx, yMid]);
       if (qIn) out.push(q);
     }
   }

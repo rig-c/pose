@@ -19,6 +19,17 @@ export function checkMappedAxis(reading: FaceAxisReading): void {
   }
   checkSpan(`${where} read`, reading.read);
   checkSpan(`${where} mapped`, reading.mapped);
+  for (const [label, value] of [
+    ['knee lower', reading.knee[0]],
+    ['knee upper', reading.knee[1]],
+    ['scale negative', reading.scale[0]],
+    ['scale positive', reading.scale[1]],
+    ['correlation', reading.corr],
+  ] as const) {
+    if (!Number.isFinite(value)) {
+      throw axisRefusal(`${where} ${label} is ${value}, expected a finite reading`);
+    }
+  }
 }
 
 /** Preserve the base pitch on frames where the nod clamp contributed zero. */
