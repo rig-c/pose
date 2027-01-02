@@ -101,7 +101,7 @@ describe('#208: two-reference regression gate and standing continuity assertions
       // Mutant #206: reintroduce world-space bridge interpolation in switch.ts / retarget.ts.
       // Must go red by name (`GATE_BRIDGE_ELBOW_INVERT` and `GATE_UNCLAIMED_TRACK`).
       {
-        const pSw = join(d206, 'src', 'switch.ts');
+        const pSw = join(d206, 'src', 'switch-bridge-gesture.ts');
         const swSrc = readFileSync(pSw, 'utf8');
         const swFrom = 'const parentTg = parentBone !== undefined ? targets.get(parentBone) : undefined;';
         expect(swSrc.split(swFrom)).toHaveLength(2);

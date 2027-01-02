@@ -95,12 +95,12 @@ describe('#102: a change of support holds the planted foot from landing through 
     const d = mkdtempSync(join(MUTANTS, 'm-'));
     try {
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
-      const path = join(d, 'src', 'legs.ts');
+      const path = join(d, 'src', 'legs-support-choose.ts');
       const src = readFileSync(path, 'utf8');
       const from = 'for (let k = freeFrom; k < i; k++) support[k] = other;\n            changes.push({ frame: freeFrom, from: cur, to: other });';
       expect(src.split(from)).toHaveLength(2);
       writeFileSync(path, src.replace(from, 'changes.push({ frame: i, from: cur, to: other });'));
-      const m = (await import(path)) as { supportsOf: typeof supportsOf; plantHip: typeof plantHip };
+      const m = (await import(join(d, 'src', 'legs.ts'))) as { supportsOf: typeof supportsOf; plantHip: typeof plantHip };
       const s = stepSwitch();
       const feet = m.supportsOf(s.ankle, s.hip, times, secondsOf, false, true);
       const p = m.plantHip(feet, s.offset, (i) => [2 * i, 0], [0, 0]);
@@ -119,12 +119,12 @@ describe('#102: a change of support holds the planted foot from landing through 
     const d = mkdtempSync(join(MUTANTS, 'm-'));
     try {
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
-      const path = join(d, 'src', 'legs.ts');
+      const path = join(d, 'src', 'legs-hip-place.ts');
       const src = readFileSync(path, 'utf8');
       const from = 'hip.push([to[0], f[1] + (to[1] - f[1]) * w]);';
       expect(src.split(from)).toHaveLength(2);
       writeFileSync(path, src.replace(from, 'hip.push([f[0] + (to[0] - f[0]) * w, f[1] + (to[1] - f[1]) * w]);'));
-      const m = (await import(path)) as { supportsOf: typeof supportsOf; plantHip: typeof plantHip };
+      const m = (await import(join(d, 'src', 'legs.ts'))) as { supportsOf: typeof supportsOf; plantHip: typeof plantHip };
       const s = stepSwitch();
       const feet: Feet = m.supportsOf(s.ankle, s.hip, times, secondsOf, false, true);
       const p = m.plantHip(feet, s.offset, (i) => [2 * i, 0], [0, 0]);

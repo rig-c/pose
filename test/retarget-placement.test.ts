@@ -50,14 +50,14 @@ describe('#110: clampArt eases at set edges, and capShortSteps caps foreshortene
     mkdirSync(MUTANTS, { recursive: true });
     const d = mkdtempSync(join(MUTANTS, 'm110-art-'));
     try {
-      const src = readFileSync(join(ROOT, 'src', 'switch.ts'), 'utf8');
+      const src = readFileSync(join(ROOT, 'src', 'switch-clamp.ts'), 'utf8');
       const from = 'const easeIn = a > 0 && da !== 0 && Math.sign(delta(a - 1)) === Math.sign(da)';
       expect(src.split(from)).toHaveLength(2);
       const mutated = src
         .replace(from, 'const easeIn = false && a > 0 && da !== 0 && Math.sign(delta(a - 1)) === Math.sign(da)')
         .replace('const easeOut = b + 1 < n && db !== 0 && Math.sign(delta(b + 1)) === Math.sign(db)', 'const easeOut = false && b + 1 < n');
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
-      writeFileSync(join(d, 'src', 'switch.ts'), mutated);
+      writeFileSync(join(d, 'src', 'switch-clamp.ts'), mutated);
       const mod = await import(join(d, 'src', 'switch.ts')) as typeof import('../src/switch.ts');
       const asked = Array.from({ length: 28 }, (_, i) => (i >= 4 && i <= 23 ? -50 : -55));
       const targets = new Map<string, number[]>([['sleeve_r0', [...asked]]]);

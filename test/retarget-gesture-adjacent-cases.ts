@@ -302,7 +302,7 @@ export const registerAdjacentGestures = () => {
       expect(Math.abs(wrap(rotM1('sleeve_l1', 29) - rotM1('sleeve_l1', 28)))).toBeGreaterThan(13.5);
 
       // Mutant 2: disabling short-stance arch blend raises stance upward hip acceleration on 10..12 by 0.5 * (planted - travel) = 1.24u.
-      const pLegs = join(dM2, 'src', 'legs.ts');
+      const pLegs = join(dM2, 'src', 'legs-hip-place.ts');
       const srcLegs = readFileSync(pLegs, 'utf8');
       const fromLegs = 'const w = (blendToFlight && blendEnd - blendAt < PLANT_BLEND ? Math.min(stepIn, blendEnd - i + 1) : stepIn) / (PLANT_BLEND + 1);';
       expect(srcLegs.split(fromLegs)).toHaveLength(2);

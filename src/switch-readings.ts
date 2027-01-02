@@ -1,6 +1,6 @@
 import type { Side } from './legs-model.ts';
 import { PHASE_SIDE, type AlternateSet, type JointMap } from './map.ts';
-import { Problems } from './problems.ts';
+import { Problems, Refusal } from './problems.ts';
 import { chainDistances } from './switch-distance.ts';
 import { median, runsOf } from './switch-report.ts';
 import { r3, r6 } from './switch-timing.ts';
@@ -22,8 +22,21 @@ export function switchReadings(map: JointMap, targets: ReadonlyMap<string, reado
   }
   const checked = new Set<string>();
   for (const a of map.alternates) {
+    if (a.chains.length === 0) {
+      problems.add('MAP_ALT_POSE', `set "${a.name}" declares no chains; switching needs at least one chain`);
+      continue;
+    }
+    for (const [bone, angle] of Object.entries(a.drawn)) {
+      if (!Number.isFinite(angle)) {
+        problems.add('MAP_ALT_TURN', `set "${a.name}" bone "${bone}" has non-finite drawn angle ${angle}°`);
+      }
+    }
     for (const name of a.chains) {
-      const chain = map.chains.find(c => c.name === name)!;
+      const chain = map.chains.find(c => c.name === name);
+      if (chain === undefined) {
+        problems.add('MAP_ALT_POSE', `set "${a.name}" references missing chain "${name}"`);
+        continue;
+      }
       chain.bones.forEach((bone, k) => {
         const from = chain.joints[k]!;
         const to = chain.joints[k + 1]!;
@@ -89,6 +102,9 @@ export function switchSpan(
   const first = on?.frame[1] ?? 0;
   const end = off?.frame[1] ?? times.length;
   const ds = distances.slice(first, end);
+  if (ds.length === 0) {
+    throw new Refusal([{ code: 'SWITCH_REPORT', text: `set "${a.name}" has empty switch span [${first}, ${end - 1}]` }]);
+  }
   const phase = a.phase === undefined ? undefined : {
     step: a.phase, side: PHASE_SIDE[a.phase],
     on: first === 0 ? null : { frame: first, from: support[first - 1] ?? null },

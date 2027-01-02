@@ -55,18 +55,29 @@ export interface PathPose {
  * setup local frame (`F0`) and `sk` are applied.
  */
 export function poseNoScale(Wp: M2, Wp0: M2, W0: M2, inherit: 'noScale' | 'noScaleOrReflection', k: number, sk: number): M2 {
+  const detWp0 = determinant(Wp0);
+  if (!Number.isFinite(detWp0) || detWp0 === 0) {
+    throw new Refusal([{ code: 'LEGS_MAP', text: `parent rest matrix has determinant ${detWp0}; noScale posing needs an invertible parent rest matrix` }]);
+  }
+  const len0 = Math.hypot(W0[0], W0[2]);
+  if (!Number.isFinite(len0) || len0 === 0) {
+    throw new Refusal([{ code: 'LEGS_MAP', text: `rest x axis has length ${len0}; noScale posing needs a non-zero finite rest x axis` }]);
+  }
   const L0 = mul(inv(Wp0), W0);
   const l0: Pt = [L0[0], L0[2]];
-  const len0 = Math.hypot(W0[0], W0[2]);
   const u0: Pt = [W0[0] / len0, W0[2] / len0];
-  const flip0 = inherit === 'noScale' && Wp0[0] * Wp0[3] - Wp0[1] * Wp0[2] < 0 ? -1 : 1;
+  const flip0 = inherit === 'noScale' && detWp0 < 0 ? -1 : 1;
   const turned0: M2 = [u0[0], -u0[1] * flip0, u0[1], u0[0] * flip0];
+  const detTurned0 = determinant(turned0);
+  if (!Number.isFinite(detTurned0) || detTurned0 === 0) {
+    throw new Refusal([{ code: 'LEGS_MAP', text: `rest turned frame has determinant ${detTurned0}; noScale posing needs an invertible rest frame` }]);
+  }
   const F0 = mul(inv(turned0), W0);
   const u = apply(Wp, apply(rot(k), l0));
   const invLen = 1 / Math.sqrt(u[0] * u[0] + u[1] * u[1]);
   const ux = u[0] * invLen;
   const uy = u[1] * invLen;
-  const flip = inherit === 'noScale' && Wp[0] * Wp[3] - Wp[1] * Wp[2] < 0 ? -1 : 1;
+  const flip = inherit === 'noScale' && determinant(Wp) < 0 ? -1 : 1;
   const turned: M2 = [ux, -uy * flip, uy, ux * flip];
   return mul(mul(turned, F0), scaleX(sk));
 }
@@ -94,9 +105,13 @@ export function pathFrom(rest: Rest, top: string, ends: readonly string[]): stri
     if (b === null) return null;
     for (const x of up) set.add(x);
   }
+  const depths = new Map<string, number>();
   const depth = (b: string): number => {
-    let d = 0;
-    for (let a = rest.get(b)!.parent; a !== null; a = rest.get(a)!.parent) d++;
+    const cached = depths.get(b);
+    if (cached !== undefined) return cached;
+    const p = rest.get(b)!.parent;
+    const d = p === null ? 0 : depth(p) + 1;
+    depths.set(b, d);
     return d;
   };
   return [...set].sort((x, y) => depth(x) - depth(y) || (x < y ? -1 : x > y ? 1 : 0));

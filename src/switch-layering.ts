@@ -52,3 +52,58 @@ export function slotLayout(group: readonly AlternateSet[], map: JointMap, slots:
   }
   return { rank, hiddenSetup, boneOwner, torsoSlot, torsoRank, touched, isBehind, isFront, baseInFront, slotChain };
 }
+
+/**
+ * Layering query for a competing group, including `isChainBehindBase` (#136/#187)
+ * with setup-slot metadata cached per chain so hot loops avoid repeated filtering.
+ */
+export function groupLayering(group: readonly AlternateSet[], map: JointMap, slots: RigSlots) {
+  const { rank, hiddenSetup, boneOwner, torsoSlot, torsoRank, touched, isBehind, isFront, baseInFront, slotChain } = slotLayout(group, map, slots);
+  const setupByChain = new Map<string, { setupSlots: string[]; minRefRank: number }>();
+  for (const s of hiddenSetup) {
+    if (slots.get(s)?.bone === torsoSlot) continue;
+    const cn = slotChain.get(s);
+    if (cn === undefined) continue;
+    let entry = setupByChain.get(cn);
+    if (entry === undefined) {
+      entry = { setupSlots: [], minRefRank: Infinity };
+      setupByChain.set(cn, entry);
+    }
+    entry.setupSlots.push(s);
+  }
+  for (const entry of setupByChain.values()) {
+    const boneSetup = entry.setupSlots.filter((s) => boneOwner.has(slots.get(s)?.bone ?? ''));
+    const refSetup = boneSetup.length > 0 ? boneSetup : entry.setupSlots;
+    entry.minRefRank = Math.min(...refSetup.map((s) => rank.get(s)!));
+  }
+  const setChainMaxRank = new WeakMap<AlternateSet, Map<string, number>>();
+  const maxRankFor = (a: AlternateSet, cn: string): number => {
+    let byChain = setChainMaxRank.get(a);
+    if (byChain === undefined) {
+      byChain = new Map<string, number>();
+      for (const s of Object.keys(a.slots)) {
+        const sc = slotChain.get(s);
+        const r = rank.get(s);
+        if (sc === undefined || r === undefined) continue;
+        const prev = byChain.get(sc);
+        if (prev === undefined || r > prev) byChain.set(sc, r);
+      }
+      setChainMaxRank.set(a, byChain);
+    }
+    return byChain.get(cn) ?? -Infinity;
+  };
+  const isChainBehindBase = (a: AlternateSet, cn: string): boolean => {
+    if (!a.chains.includes(cn)) return false;
+    if (isBehind(a)) return true;
+    const entry = setupByChain.get(cn);
+    if (entry === undefined) return false;
+    const { setupSlots, minRefRank } = entry;
+    const maxSetRank = maxRankFor(a, cn);
+    if (setupSlots.length === 0 || maxSetRank === -Infinity) return false;
+    if (setupSlots.every((s) => Object.hasOwn(a.slots, s))) {
+      if (setupSlots.every((s) => a.slots[s] !== undefined && a.slots[s] !== slots.get(s)?.setup)) return true;
+    }
+    return setupSlots.every((s) => a.hides.includes(s)) && maxSetRank < minRefRank;
+  };
+  return { torsoSlot, torsoRank, touched, isBehind, isFront, isChainBehindBase, baseInFront, slotChain };
+}
