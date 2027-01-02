@@ -11,16 +11,16 @@ import { cleanFromFlags } from './src/cli-clean.ts';
 import { buildClothArgs } from './src/cli-cloth.ts';
 import { buildCompareArgs } from './src/cli-compare.ts';
 import { runConvertFromFlags } from './src/cli-convert.ts';
+import { formatCliError } from './src/cli-errors.ts';
+import { runExtractFromFlags } from './src/cli-extract.ts';
+import { hasStandaloneHelp } from './src/cli-help.ts';
 import { buildPelvisArgs } from './src/cli-pelvis.ts';
-import { flipOf, shortOf, legScaleOf, depthShadeOf, depthShadeChainsOf, depthScaleOf, stanceOf, floorOf, reduceOf } from './src/cli-retarget.ts';
-import { Usage, animationNameOf, need, num, skirtSlotsOf, windowsOf } from './src/cli-values.ts';
+import { buildRetargetArgs } from './src/cli-retarget.ts';
+import { Usage } from './src/cli-values.ts';
 import { runCloth } from './src/cloth.ts';
-import { lineOf, Refusal } from './src/problems.ts';
 import { runCompare, type CompareArgs } from './src/runcompare.ts';
 import { runPelvis } from './src/pelvis.ts';
-import { PROVENANCE_FILE } from './src/provenance.ts';
 import { runRetarget, type RetargetArgs } from './src/run.ts';
-import { runExtract } from './src/runextract.ts';
 
 const HELP = `rig-pose ${pkg.version} — motion from a pose sequence onto a rig-c rig
 
@@ -441,77 +441,13 @@ const RETARGET_ALIASES = { sequence: 'pose', animation: 'name' } as const;
 
 function retargetArgs(argv: string[]): RetargetArgs {
   const f = parseFlags(argv, ['rig', 'map', 'pose', 'out', 'name', 'person', 'base-motion', 'images', 'min-score', 'smooth', 'flip', 'short', 'bends', 'bend-tolerance', 'switch-tolerance', 'switch-min', 'switch-at', 'profile', 'build', 'reference', 'render', 'parts', 'report', 'camera', 'leg-scale', 'depth-scale', 'depth-shade', 'depth-shade-chains', 'idle', 'merge', 'reduce', 'reduce-hip', 'stance', 'floor', 'draw-order', 'contact-keys', 'shoulder-lift', 'cloth-track', 'cloth-windows', 'skirt-slots'], ['coco', 'plant-feet', 'carry-idle', 'raised-by-head', 'reduce-keep-planted', 'verbose', 'summary'], RETARGET_ALIASES);
-  if (f.has('depth-shade-chains') && !f.has('depth-shade')) throw new Usage('--depth-shade-chains needs --depth-shade; it selects the mapped limb chains to shade');
-  if (f.has('verbose') && f.has('summary')) throw new Usage('--verbose and --summary are both given; --verbose prints every line in full and --summary one line per measure, so give one');
-  if (f.has('reference') && !f.has('build')) throw new Usage(`--reference needs --build: the record it goes in is written beside the build (${PROVENANCE_FILE})`);
-  if (f.has('cloth-windows') && !f.has('cloth-track')) throw new Usage('--cloth-windows is given without --cloth-track; it names the windows --cloth-track fits over');
-  if (f.has('skirt-slots') && !f.has('cloth-track')) throw new Usage('--skirt-slots is given without --cloth-track; it names the skirt slots --cloth-track measures');
-  let clothWindows: RetargetArgs['clothWindows'];
-  if (f.has('cloth-windows')) {
-    clothWindows = windowsOf(f.get('cloth-windows')!, '--cloth-windows');
-  }
-  let skirtSlots: RetargetArgs['skirtSlots'];
-  if (f.has('skirt-slots')) {
-    skirtSlots = skirtSlotsOf(f.get('skirt-slots')!);
-  }
-  const bends = f.get('bends') ?? 'refuse';
-  if (bends !== 'refuse' && bends !== 'clamp') throw new Usage(`--bends is "${bends}"; it must be refuse or clamp`);
-  const switchAt = f.get('switch-at') ?? 'first';
-  if (switchAt !== 'peak' && switchAt !== 'first') throw new Usage(`--switch-at is "${switchAt}"; it must be peak or first`);
   const rawProfile = f.get('profile') ?? 'spine';
   if (rawProfile !== 'spine' && rawProfile !== 'rig-play' && rawProfile !== 'spine-html') {
     throw new Usage(`--profile is "${rawProfile}"; it must be spine or rig-play`);
   }
   const profile: RetargetArgs['profile'] = rawProfile === 'spine' ? 'spine' : 'rig-play';
-  const drawOrder = f.get('draw-order');
-  if (drawOrder !== undefined && drawOrder !== 'depth') throw new Usage(`--draw-order is "${drawOrder}"; it must be depth (the order is keyed from the sequence's depth, rig-c/pose#304)`);
-  const name = animationNameOf(f.get('name') ?? 'dance', argv.includes('--name') || !argv.includes('--animation') ? '--name' : '--animation');
-  const parsed: RetargetArgs = {
-    rig: need(f, 'rig'),
-    map: need(f, 'map'),
-    pose: need(f, 'pose', 'sequence'),
-    out: need(f, 'out'),
-    name,
-    coco: f.has('coco'),
-    person: f.get('person'),
-    baseMotion: f.get('base-motion'),
-    images: f.get('images'),
-    minScore: num(f, 'min-score', 0.3, (n) => n >= 0, 'a number ≥ 0'),
-    smoothAlias: f.get('smooth'),
-    flip: flipOf(f),
-    short: shortOf(f),
-    legScale: legScaleOf(f),
-    ...(f.has('depth-scale') ? { depthScale: depthScaleOf(f) } : {}),
-    ...(f.has('depth-shade') ? { depthShade: depthShadeOf(f) } : {}),
-    ...(f.has('depth-shade-chains') ? { depthShadeChains: depthShadeChainsOf(f.get('depth-shade-chains')!) } : {}),
-    plantFeet: f.has('plant-feet'),
-    stance: stanceOf(f),
-    ...floorOf(f),
-    raisedByHead: f.has('raised-by-head'),
-    bends,
-    bendTolerance: num(f, 'bend-tolerance', 0, (n) => n >= 0 && n < 180, 'degrees in [0, 180)'),
-    switchTolerance: num(f, 'switch-tolerance', 25, (n) => n >= 0 && n < 180, 'degrees in [0, 180)'),
-    switchMin: num(f, 'switch-min', 0.25, (n) => n >= 0, 'seconds ≥ 0'),
-    switchAt,
-    profile,
-    build: f.get('build'),
-    reference: f.get('reference'),
-    render: f.get('render'),
-    parts: f.get('parts'),
-    report: f.get('report'),
-    camera: f.get('camera'),
-    idle: f.get('idle'),
-    carryIdle: f.has('carry-idle'),
-    merge: f.get('merge'),
-    ...reduceOf(f),
-    output: f.has('verbose') ? 'verbose' : f.has('summary') ? 'summary' : 'default',
-    ...(drawOrder !== undefined ? { drawOrder: 'depth' as const } : {}),
-    ...(f.has('shoulder-lift') ? { shoulderLiftFile: f.get('shoulder-lift')! } : {}),
-    ...(f.has('contact-keys') ? { contactKeysFile: f.get('contact-keys')! } : {}),
-    ...(f.has('cloth-track') ? { clothTrackFile: f.get('cloth-track')! } : {}),
-    ...(clothWindows !== undefined ? { clothWindows } : {}),
-    ...(skirtSlots !== undefined ? { skirtSlots } : {}),
-  };
+  const nameFlag = argv.includes('--name') || !argv.includes('--animation') ? '--name' : '--animation';
+  const parsed = buildRetargetArgs(f, profile, nameFlag);
   if (rawProfile === 'spine-html') {
     process.stderr.write('rig-pose: --profile spine-html is deprecated and reads as --profile rig-play, the same rules; it is accepted through 1.x — pass --profile rig-play\n');
   }
@@ -526,19 +462,6 @@ function compareArgs(argv: string[]): CompareArgs {
 function runClean(argv: string[], say: (l: string) => void): void {
   const f = parseFlags(argv, ['pose', 'out', 'legs', 'rest', 'person', 'hold', 'hold-speed', 'hold-reach', 'depth'], ['loop', 'coco', 'hips-inferred']);
   cleanFromFlags(f, say);
-}
-
-const KNOWN_COMMANDS = new Set(['extract', 'pelvis', 'clean', 'retarget', 'convert', 'compare', 'cloth']);
-const SWITCH_FLAGS = new Set(['coco', 'plant-feet', 'carry-idle', 'raised-by-head', 'reduce-keep-planted', 'verbose', 'summary', 'loop', 'hips-inferred']);
-
-function hasStandaloneHelp(cmd: string, rest: readonly string[]): boolean {
-  if (!KNOWN_COMMANDS.has(cmd)) return false;
-  for (let i = 0; i < rest.length; i++) {
-    const a = rest[i]!;
-    if (a === '--help') return true;
-    if (a.startsWith('--') && !SWITCH_FLAGS.has(a.slice(2))) i++;
-  }
-  return false;
 }
 
 export function main(argv: string[]): number {
@@ -570,12 +493,7 @@ export function main(argv: string[]): number {
     }
     if (cmd === 'extract') {
       const f = parseFlags(rest, ['model', 'map', 'animation', 'fps', 'out'], ['loop']);
-      const model = need(f, 'model');
-      const map = need(f, 'map');
-      const animation = need(f, 'animation');
-      const out = need(f, 'out');
-      need(f, 'fps');
-      runExtract({ model, map, animation, fps: num(f, 'fps', 0, n => n > 0, 'a positive finite frame rate'), loop: f.has('loop'), out }, l => process.stdout.write(`${l}\n`));
+      runExtractFromFlags(f, (l) => process.stdout.write(`${l}\n`));
       return 0;
     }
     if (cmd === 'clean') {
@@ -600,27 +518,7 @@ export function main(argv: string[]): number {
     process.stderr.write(`rig-pose: unknown command "${cmd}" — the commands are: extract, pelvis, clean, retarget, convert, compare, cloth\n`);
     return 2;
   } catch (error) {
-    let e = error;
-    if ((cmd === 'clean' || cmd === 'pelvis') && error instanceof Error && 'syscall' in error && 'path' in error) {
-      const flag = ['--pose', '--out', '--pelvis-keys', '--frames'].find(name => {
-        const i = rest.indexOf(name);
-        return i >= 0 && rest[i + 1] === error.path;
-      });
-      if (flag) e = new Refusal([{ code: 'ARG_PATH', text: `${flag} ${error.path} — ${error.message}` }]);
-    }
-    if (e instanceof Usage) {
-      process.stderr.write(`rig-pose ${cmd}: ${e.message} (rig-pose --help)\n`);
-      return 2;
-    }
-    if (e instanceof Refusal) {
-      for (const p of e.problems) {
-        if (verbose) for (const d of p.detail ?? []) process.stderr.write(`FAIL  ${lineOf(d)}\n`);
-        process.stderr.write(`FAIL  ${lineOf(p)}\n`);
-      }
-      process.stderr.write(`rig-pose ${cmd}: ${e.problems.length} problem(s) — ${cmd === 'compare' ? 'not compared' : 'nothing written'}\n`);
-      return 1;
-    }
-    throw e;
+    return formatCliError(cmd, rest, verbose, error);
   }
 }
 

@@ -123,7 +123,7 @@ describe('#251: --reduce-keep-planted keeps the supporting leg chain dense on it
         cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
         cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
         cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-        const path = join(d, 'src', 'run.ts');
+        const path = join(d, 'src', 'run-reduce.ts');
         const before = readFileSync(path, 'utf8');
         expect(before.split(mu.from)).toHaveLength(2);
         writeFileSync(path, before.replace(mu.from, mu.to));
