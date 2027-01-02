@@ -28,6 +28,7 @@ function holdOf(f: Map<string, string>): { speed: number; reach: number } | 'off
 function windowOf(f: Map<string, string>, name: string, dflt: number): number {
   const v = f.get(name);
   if (v === undefined) return dflt;
+  if (v.trim() === '') throw new Usage(`--${name} is blank; it must be 1 (none) or an odd whole number ≥ 5`);
   const n = Number(v);
   const why = windowProblem(`--${name}`, Number.isFinite(n) ? n : NaN);
   if (!Number.isFinite(n) || why !== null) throw new Usage(why ?? `--${name} is "${v}"; it must be 1 (none) or an odd whole number ≥ 5`);

@@ -1,4 +1,5 @@
 import { Usage } from './cli-values.ts';
+import { figureScalePath } from './figurescalerecord.ts';
 import { Refusal, lineOf } from './problems.ts';
 
 export function formatCliError(cmd: string, rest: readonly string[], verbose: boolean, error: unknown): number {
@@ -6,7 +7,10 @@ export function formatCliError(cmd: string, rest: readonly string[], verbose: bo
   if ((cmd === 'clean' || cmd === 'pelvis') && error instanceof Error && 'syscall' in error && 'path' in error) {
     const flag = ['--pose', '--out', '--pelvis-keys', '--frames'].find((name) => {
       const i = rest.indexOf(name);
-      return i >= 0 && rest[i + 1] === error.path;
+      if (i < 0) return false;
+      const target = rest[i + 1];
+      if (target === error.path) return true;
+      return cmd === 'clean' && name === '--out' && target !== undefined && figureScalePath(target) === error.path;
     });
     if (flag) e = new Refusal([{ code: 'ARG_PATH', text: `${flag} ${error.path} — ${error.message}` }]);
   }

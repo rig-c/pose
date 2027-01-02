@@ -35,7 +35,7 @@ import { bodyReport, buildRecord, contactReport, feetReport, orderReport, stance
 import { solvePose } from './run-solve.ts';
 import { formatStance } from './run-stance.ts';
 import { gateLine, summaryLines } from './run-summary.ts';
-import { ankleDriftLine, describeReduction, footReduce, heldLine, holdParents, legTolerance, supportFrames, type AnkleDrift } from './run-tolerances.ts';
+import { ankleDriftLine, ankleLegRatio, describeReduction, footReduce, heldLine, holdParents, legTolerance, requireFiniteTolerance, supportFrames, type AnkleDrift } from './run-tolerances.ts';
 import { composeTracks } from './run-tracks.ts';
 import type { RetargetArgs, RunResult } from './run-types.ts';
 
@@ -132,19 +132,13 @@ export function runRetarget(a: RetargetArgs, log: (line: string) => void): RunRe
     const support = a.reduce !== undefined && a.reduceKeepPlanted === true && r.feet !== null ? supportFrames(r.feet.supports) : undefined;
     const landings = measureLanding(doc, a.name, map, r, posed, support).map((l) => {
       if (a.reduce === undefined) return l;
-      const requireFiniteTolerance = (value: number, detail: string): number => {
-        if (!Number.isFinite(value)) {
-          throw new Refusal([{ code: 'REDUCE_TOLERANCE', text: `bone "${l.bone}" has non-finite landing tolerance ${detail}` }]);
-        }
-        return value;
-      };
       // #283: a chain's own tolerance is added as the run's is; the sum is rounded only under a per-chain --reduce.
       if (l.kind === 'angle') {
         const nextTol = a.reduceChains === undefined ? l.tolerance + a.reduce : Number((l.tolerance + reduceOf!(l.bone)).toPrecision(12));
-        return { ...l, tolerance: requireFiniteTolerance(nextTol, `${l.tolerance} + angle reduce`) };
+        return { ...l, tolerance: requireFiniteTolerance(l.bone, nextTol, `${l.tolerance} + angle reduce`) };
       }
       if (l.kind === 'origin' && a.reduceHip !== undefined) {
-        return { ...l, tolerance: requireFiniteTolerance(l.tolerance + a.reduceHip, `${l.tolerance} + ${a.reduceHip}`) };
+        return { ...l, tolerance: requireFiniteTolerance(l.bone, l.tolerance + a.reduceHip, `${l.tolerance} + ${a.reduceHip}`) };
       }
       if (l.kind !== 'foot') return l;
       const ankle = l.bone.replace(/:tip$/, '');
@@ -152,22 +146,17 @@ export function runRetarget(a: RetargetArgs, log: (line: string) => void): RunRe
       const by = prior?.reduce ?? footReduce(rest, r, ankle, a.reduce, a.reduceHip, a.reduceChains === undefined ? undefined : reduceOf!);
       // #251: on its support frames every mapped bone from the hip down was kept at its target, so only the hip's tolerance moves it.
       const hip = a.reduceHip ?? 0;
-      const totalTol = requireFiniteTolerance(l.tolerance + by, `${l.tolerance} + ${by}`);
+      const totalTol = requireFiniteTolerance(l.bone, l.tolerance + by, `${l.tolerance} + ${by}`);
       if (prior === undefined) {
         const lb = legBonesOf(map);
         const side = lb?.r.ankle === ankle ? 'r' : lb?.l.ankle === ankle ? 'l' : null;
-        const legs = (u: number) => {
-          if (side === null || r.rigLeg === null || !Number.isFinite(u) || !Number.isFinite(r.rigLeg[side]) || r.rigLeg[side] <= 0) return null;
-          const q = u / r.rigLeg[side];
-          return Number.isFinite(q) ? q : null;
-        };
-        const heldUnits = support === undefined || side === null || support[side].size === 0 ? null : requireFiniteTolerance(l.tolerance + hip, `${l.tolerance} + ${hip}`);
-        const held = support === undefined ? {} : { support: heldUnits === null ? null : { reduce: hip, units: heldUnits, legLengths: legs(heldUnits) } };
+        const heldUnits = support === undefined || side === null || support[side].size === 0 ? null : requireFiniteTolerance(l.bone, l.tolerance + hip, `${l.tolerance} + ${hip}`);
+        const held = support === undefined ? {} : { support: heldUnits === null ? null : { reduce: hip, units: heldUnits, legLengths: ankleLegRatio(r.rigLeg, side, heldUnits) } };
         // #283: under a per-chain --reduce, the tolerance its leg was reduced within.
         const leg = a.reduceChains === undefined ? {} : { legTolerance: legTolerance(rest, r, ankle, reduceOf!) };
-        drift.push({ bone: l.bone, side, plant: l.tolerance, reduce: by, units: l.tolerance + by, legLengths: legs(totalTol), ...held, ...leg });
+        drift.push({ bone: l.bone, side, plant: l.tolerance, reduce: by, units: l.tolerance + by, legLengths: ankleLegRatio(r.rigLeg, side, totalTol), ...held, ...leg });
       }
-      const chosen = l.on === 'support' ? requireFiniteTolerance(l.tolerance + hip, `${l.tolerance} + ${hip}`) : totalTol;
+      const chosen = l.on === 'support' ? requireFiniteTolerance(l.bone, l.tolerance + hip, `${l.tolerance} + ${hip}`) : totalTol;
       return { ...l, tolerance: chosen };
     });
     // The dense depth tracks are appended after reduction. Their landings

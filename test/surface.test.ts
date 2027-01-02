@@ -42,16 +42,17 @@ test('runtime mutant: a help-only unlisted flag is refused by its command and na
   // Copy only the CLI's inputs to a disposable private directory.
   // Source mutations in controls never touch the checkout; restore the copy before removing it.
   const dir = privateCopy();
-  const source = readFileSync(join(ROOT, 'cli.ts'), 'utf8');
+  const helpFile = join(ROOT, 'src', 'cli-help-retarget.ts');
+  const source = readFileSync(helpFile, 'utf8');
   const before = hash(source);
   try {
     const control = () => spawnSync(process.execPath, ['test', 'test/surface.test.ts', '--test-name-pattern', '^runtime surface:'], { cwd: dir, encoding: 'utf8' });
-    writeFileSync(join(dir, 'cli.ts'), source);
+    writeFileSync(join(dir, 'src', 'cli-help-retarget.ts'), source);
     const green = control();
     expect(green.status, green.stdout + green.stderr).toBe(0);
     const mutant = source.replace('\nretarget\n', '\nretarget\n  --unlisted-surface <n>  planted only in help, not in parseFlags\n');
     expect(mutant).not.toBe(source);
-    writeFileSync(join(dir, 'cli.ts'), mutant);
+    writeFileSync(join(dir, 'src', 'cli-help-retarget.ts'), mutant);
     const help = runHelp(['retarget'], join(dir, 'cli.ts'));
     const problems = auditHelp(help, TEXT);
     expect(problems).toEqual(['SURFACE_UNLISTED_FLAG: retarget --unlisted-surface: 0 classification row(s) in RELEASING.md; expected exactly 1 promised or courtesy']);
@@ -60,13 +61,13 @@ test('runtime mutant: a help-only unlisted flag is refused by its command and na
     expect(red.status).toBe(1);
     expect(red.stdout + red.stderr).toContain('SURFACE_UNLISTED_FLAG: retarget --unlisted-surface');
     console.log('SURFACE_MUTANT flag: control exit 0; planted help-only flag exit 1; named retarget --unlisted-surface');
-    writeFileSync(join(dir, 'cli.ts'), source);
-    expect(hash(readFileSync(join(dir, 'cli.ts'), 'utf8'))).toBe(before);
+    writeFileSync(join(dir, 'src', 'cli-help-retarget.ts'), source);
+    expect(hash(readFileSync(join(dir, 'src', 'cli-help-retarget.ts'), 'utf8'))).toBe(before);
     const restored = control();
     expect(restored.status, restored.stdout + restored.stderr).toBe(0);
-    console.log(`SURFACE_MUTANT restored cli.ts sha256 ${before}; control exit 0`);
+    console.log(`SURFACE_MUTANT restored src/cli-help-retarget.ts sha256 ${before}; control exit 0`);
   } finally {
-    expect(hash(readFileSync(join(ROOT, 'cli.ts'), 'utf8'))).toBe(before);
+    expect(hash(readFileSync(helpFile, 'utf8'))).toBe(before);
     rmSync(dir, { recursive: true, force: true });
   }
 }, 30_000);

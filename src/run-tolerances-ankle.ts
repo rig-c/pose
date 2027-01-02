@@ -92,3 +92,16 @@ export function legTolerance(rest: Rest, r: ReturnType<typeof retarget>, ankle: 
   for (let b: string | null = rest.get(ankle)!.parent; b !== null && b !== top; b = rest.get(b)!.parent) deg = Math.max(deg, tolOf(b));
   return deg;
 }
+
+export function requireFiniteTolerance(bone: string, value: number, detail: string): number {
+  if (!Number.isFinite(value)) {
+    throw new Refusal([{ code: 'REDUCE_TOLERANCE', text: `bone "${bone}" has non-finite landing tolerance ${detail}` }]);
+  }
+  return value;
+}
+
+export function ankleLegRatio(rigLeg: Readonly<Record<'r' | 'l', number>> | null, side: 'r' | 'l' | null, u: number): number | null {
+  if (side === null || rigLeg === null || !Number.isFinite(u) || !Number.isFinite(rigLeg[side]) || rigLeg[side] <= 0) return null;
+  const q = u / rigLeg[side];
+  return Number.isFinite(q) ? q : null;
+}
