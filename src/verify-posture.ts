@@ -8,8 +8,6 @@ import { measuredAim } from './verify-aim.ts';
 import { postureReference } from './verify-posture-reference.ts';
 import { measureBounce } from './verify-bounce.ts';
 
-export { postureLines } from './verify-posture-lines.ts';
-
 export interface Posture {
   /** The chain read as the pelvis (joints r_hip → l_hip), and the rig points the reading used. */
   pelvis: string;
@@ -84,7 +82,14 @@ export interface Posture {
   bounce?: BounceSpan[];
 }
 
-const unwrapped = (xs: number[]): number[] => xs.map((x) => xs[0]! + wrap(x - xs[0]!));
+const unwrapped = (xs: number[]): number[] => {
+  if (xs.length === 0) return [];
+  const base = xs[0]!;
+  return xs.map((x) => {
+    const diff = x - base;
+    return Number.isFinite(diff) ? base + wrap(diff) : NaN;
+  });
+};
 
 /**
  * The pelvis, the reference beside the rig. A reading, not a gate: the
@@ -135,7 +140,13 @@ export function measurePosture(posed: Array<Map<string, RawBone>>, lengths: Read
     else {
       const reference = rangeOf(unwrapped(refTilt));
       const rig = rangeOf(unwrapped(rigTilt));
-      tilt = { reference, rig, ratio: rig.range / reference.range };
+      if (!Number.isFinite(reference.range) || !Number.isFinite(rig.range)) {
+        why = `bone "${bone}" has non-finite tilt range`;
+      } else if (reference.range === 0) {
+        why = `reference tilt range is 0`;
+      } else {
+        tilt = { reference, rig, ratio: rig.range / reference.range };
+      }
     }
   }
 
@@ -149,23 +160,23 @@ export function measurePosture(posed: Array<Map<string, RawBone>>, lengths: Read
   if (refSway.length > 0) {
     const refR = rangeOf(refSway);
     const refWidth = medianOf(refSw);
-    const reference = { ...refR, shoulderWidth: refWidth, rangeSw: refR.range / refWidth };
+    const reference = { ...refR, shoulderWidth: refWidth, rangeSw: refWidth > 0 ? refR.range / refWidth : 0 };
     let rig: NonNullable<Posture['sway']>['rig'] = null;
-    if (rigShoulder !== null) {
+    if (rigShoulder !== null && posed.length > 0 && posed.every((b) => b.has(r.origin!.bone) && pointAt(b, lengths, rigShoulder) !== null)) {
       const xs = posed.map((b) => b.get(r.origin!.bone)!.worldX - pointAt(b, lengths, rigShoulder)![0]);
       const rr = rangeOf(xs);
       const width = armR !== undefined && armL !== undefined ? medianOf(posed.map((b) => {
-        const p = pointAt(b, lengths, armR)!;
-        const q = pointAt(b, lengths, armL)!;
-        return Math.hypot(q[0] - p[0], q[1] - p[1]);
+        const p = pointAt(b, lengths, armR);
+        const q = pointAt(b, lengths, armL);
+        return p === null || q === null ? NaN : Math.hypot(q[0] - p[0], q[1] - p[1]);
       })) : null;
-      rig = { ...rr, shoulderWidth: width, rangeSw: width === null ? null : rr.range / width };
+      rig = { ...rr, shoulderWidth: width, rangeSw: width === null || !(width > 0) ? null : rr.range / width };
     }
     sway = {
       reference,
       rig,
-      ratio: rig === null ? null : rig.range / reference.range,
-      ratioSw: rig === null || rig.rangeSw === null ? null : rig.rangeSw / reference.rangeSw,
+      ratio: rig === null || !(reference.range > 0) ? null : rig.range / reference.range,
+      ratioSw: rig === null || rig.rangeSw === null || !(reference.rangeSw > 0) ? null : rig.rangeSw / reference.rangeSw,
     };
     // rig-c/pose#295: a pelvis bone keyed from the track turns the bones it carries about its own origin, and the
     // rig's mid-shoulder with them; the trunk's own sway is the mid-shoulder about the origin it carries.

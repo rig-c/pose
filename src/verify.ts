@@ -17,7 +17,8 @@ export { type Landing, ANGLE_TOLERANCE, ORIGIN_TOLERANCE, SCALE_TOLERANCE, FOOT_
 
 export { type Shear, measureShear, type FeetReading, measureFeet, type JitterRow, measureJitter, jitterLine } from './verify-motion.ts';
 export { type Range, type BounceMetric, type BounceSpan, POSTURE_DETREND_HALF_WINDOW } from './verify-stats.ts';
-export { type Posture, measurePosture, postureLines } from './verify-posture.ts';
+export { type Posture, measurePosture } from './verify-posture.ts';
+export { postureLines } from './verify-posture-lines.ts';
 
 function checkTimes(times: readonly number[], animation: string): void {
   if (!times.length) refuseLanding(`"${animation}" has no frames`);
