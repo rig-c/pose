@@ -111,9 +111,9 @@ describe('#251: --reduce-keep-planted keeps the supporting leg chain dense on it
   });
 
   // The option dropped silently — parsed, but no frame kept — must make the support landing red, by name.
-  const DROPS: Array<{ name: string; from: string; to: string }> = [
-    { name: 'the support frames not added to keep', from: 'if (mapped.has(b)) add(b, ...frames);', to: 'if (mapped.has(b)) add(b);' },
-    { name: 'the flag not passed to the reduction', from: 'reduceTracks(r, map, rest, a.reduce, a.reduceHip, a.reduceKeepPlanted === true)', to: 'reduceTracks(r, map, rest, a.reduce, a.reduceHip, false)' },
+  const DROPS: Array<{ name: string; file: string; from: string; to: string }> = [
+    { name: 'the support frames not added to keep', file: 'run-reduce.ts', from: 'if (mapped.has(b)) add(b, ...frames);', to: 'if (mapped.has(b)) add(b);' },
+    { name: 'the flag not passed to the reduction', file: 'run.ts', from: 'reduceTracks(r, map, rest, a.reduce, a.reduceHip, a.reduceKeepPlanted === true)', to: 'reduceTracks(r, map, rest, a.reduce, a.reduceHip, false)' },
   ];
   for (const mu of DROPS) {
     test(`mutant: ${mu.name} — POSE_LANDS names the supporting ankle on its support frames`, () => {
@@ -123,7 +123,7 @@ describe('#251: --reduce-keep-planted keeps the supporting leg chain dense on it
         cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
         cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
         cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-        const path = join(d, 'src', 'run-reduce.ts');
+        const path = join(d, 'src', mu.file);
         const before = readFileSync(path, 'utf8');
         expect(before.split(mu.from)).toHaveLength(2);
         writeFileSync(path, before.replace(mu.from, mu.to));
