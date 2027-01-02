@@ -6,18 +6,18 @@
  * refusal names the rule, the object, the value found and the value required,
  * and the exit code says which kind of outcome it was.
  */
-import { readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import pkg from './package.json' with { type: 'json' };
 import { cleanFromFlags } from './src/cli-clean.ts';
+import { buildClothArgs } from './src/cli-cloth.ts';
+import { buildCompareArgs } from './src/cli-compare.ts';
+import { runConvertFromFlags } from './src/cli-convert.ts';
+import { buildPelvisArgs } from './src/cli-pelvis.ts';
 import { flipOf, shortOf, legScaleOf, depthShadeOf, depthShadeChainsOf, depthScaleOf, stanceOf, floorOf, reduceOf } from './src/cli-retarget.ts';
-import { Usage, need, num } from './src/cli-values.ts';
-import { convertCoco17, writePoseSequence } from './src/pose.ts';
-import { runCloth, type ClothArgs } from './src/cloth.ts';
-import { parseWindows } from './src/compare.ts';
-import { lineOf, Problems, Refusal } from './src/problems.ts';
-import { makeOutDirs, planOutDirs } from './src/outdir.ts';
+import { Usage, animationNameOf, need, num, skirtSlotsOf, windowsOf } from './src/cli-values.ts';
+import { runCloth } from './src/cloth.ts';
+import { lineOf, Refusal } from './src/problems.ts';
 import { runCompare, type CompareArgs } from './src/runcompare.ts';
-import { PELVIS_MODES, runPelvis, type PelvisMode } from './src/pelvis.ts';
+import { runPelvis } from './src/pelvis.ts';
 import { PROVENANCE_FILE } from './src/provenance.ts';
 import { runRetarget, type RetargetArgs } from './src/run.ts';
 import { runExtract } from './src/runextract.ts';
@@ -448,16 +448,11 @@ function retargetArgs(argv: string[]): RetargetArgs {
   if (f.has('skirt-slots') && !f.has('cloth-track')) throw new Usage('--skirt-slots is given without --cloth-track; it names the skirt slots --cloth-track measures');
   let clothWindows: RetargetArgs['clothWindows'];
   if (f.has('cloth-windows')) {
-    const w = parseWindows(f.get('cloth-windows')!);
-    if (typeof w === 'string') throw new Usage(`--cloth-windows is "${f.get('cloth-windows')}": ${w}; it must be t0-t1[,t0-t1...] in seconds`);
-    clothWindows = w;
+    clothWindows = windowsOf(f.get('cloth-windows')!, '--cloth-windows');
   }
   let skirtSlots: RetargetArgs['skirtSlots'];
   if (f.has('skirt-slots')) {
-    const raw = f.get('skirt-slots')!;
-    const list = raw.split(',').map((s) => s.trim()).filter((s) => s.length > 0);
-    if (list.length === 0) throw new Usage(`--skirt-slots is "${raw}"; it must be one or more comma-separated slot names`);
-    skirtSlots = list;
+    skirtSlots = skirtSlotsOf(f.get('skirt-slots')!);
   }
   const bends = f.get('bends') ?? 'refuse';
   if (bends !== 'refuse' && bends !== 'clamp') throw new Usage(`--bends is "${bends}"; it must be refuse or clamp`);
@@ -470,12 +465,7 @@ function retargetArgs(argv: string[]): RetargetArgs {
   const profile: RetargetArgs['profile'] = rawProfile === 'spine' ? 'spine' : 'rig-play';
   const drawOrder = f.get('draw-order');
   if (drawOrder !== undefined && drawOrder !== 'depth') throw new Usage(`--draw-order is "${drawOrder}"; it must be depth (the order is keyed from the sequence's depth, rig-c/pose#304)`);
-  const name = f.get('name') ?? 'dance';
-  if (!/^[A-Za-z0-9_.-]+$/.test(name)) throw new Usage(`${argv.includes('--name') || !argv.includes('--animation') ? '--name' : '--animation'} is "${name}"; an animation name here is letters, digits, _ . -`);
-  // These numeric flags accept zero, so Number's conversion of whitespace to zero needs its own check.
-  for (const flag of ['min-score', 'bend-tolerance', 'switch-tolerance', 'switch-min', 'floor']) {
-    if (f.get(flag)?.trim() === '') throw new Usage(`--${flag} is blank; it must be a number`);
-  }
+  const name = animationNameOf(f.get('name') ?? 'dance', argv.includes('--name') || !argv.includes('--animation') ? '--name' : '--animation');
   const parsed: RetargetArgs = {
     rig: need(f, 'rig'),
     map: need(f, 'map'),
@@ -530,32 +520,7 @@ function retargetArgs(argv: string[]): RetargetArgs {
 
 function compareArgs(argv: string[]): CompareArgs {
   const f = parseFlags(argv, ['reference', 'render', 'map', 'retarget-report', 'reference-hands', 'render-hands', 'cloth-reference', 'cloth-render', 'cloth-windows', 'report', 'sheet'], []);
-  const pair = (x: string, y: string) => {
-    if (f.has(x) !== f.has(y)) throw new Usage(`--${f.has(x) ? x : y} is given without --${f.has(x) ? y : x}; the two are read together, so both sides are measured the same way`);
-  };
-  pair('reference-hands', 'render-hands');
-  pair('cloth-reference', 'cloth-render');
-  let clothWindows: CompareArgs['clothWindows'];
-  if (f.has('cloth-reference') && !f.has('cloth-windows')) throw new Usage('--cloth-reference and --cloth-render need --cloth-windows <t0-t1,...>: the figures are read per window');
-  if (f.has('cloth-windows')) {
-    if (!f.has('cloth-reference')) throw new Usage('--cloth-windows is given without --cloth-reference and --cloth-render');
-    const w = parseWindows(f.get('cloth-windows')!);
-    if (typeof w === 'string') throw new Usage(`--cloth-windows is "${f.get('cloth-windows')}": ${w}; it must be t0-t1[,t0-t1...] in seconds`);
-    clothWindows = w;
-  }
-  return {
-    reference: need(f, 'reference'),
-    render: need(f, 'render'),
-    map: need(f, 'map'),
-    retargetReport: f.get('retarget-report'),
-    referenceHands: f.get('reference-hands'),
-    renderHands: f.get('render-hands'),
-    clothReference: f.get('cloth-reference'),
-    clothRender: f.get('cloth-render'),
-    clothWindows,
-    report: f.get('report'),
-    sheet: f.get('sheet'),
-  };
+  return buildCompareArgs(f);
 }
 
 function runClean(argv: string[], say: (l: string) => void): void {
@@ -563,24 +528,17 @@ function runClean(argv: string[], say: (l: string) => void): void {
   cleanFromFlags(f, say);
 }
 
-function convertPath<T>(flag: '--coco' | '--out', path: string, io: () => T): T {
-  try {
-    return io();
-  } catch (e) {
-    if (!(e instanceof Error) || !('code' in e)) throw e;
-    throw new Refusal([{ code: 'ARG_PATH', text: `${flag} ${path} — ${e.message}` }]);
-  }
-}
+const KNOWN_COMMANDS = new Set(['extract', 'pelvis', 'clean', 'retarget', 'convert', 'compare', 'cloth']);
+const SWITCH_FLAGS = new Set(['coco', 'plant-feet', 'carry-idle', 'raised-by-head', 'reduce-keep-planted', 'verbose', 'summary', 'loop', 'hips-inferred']);
 
-function checkConvertPaths(input: string, out: string, p: Problems): void {
-  const source = convertPath('--coco', input, () => statSync(input, { bigint: true }));
-  if (!source.isFile()) p.add('ARG_PATH', `--coco ${input} is not a regular file`);
-  const target = convertPath('--out', out, () => statSync(out, { bigint: true, throwIfNoEntry: false }));
-  if (target === undefined) return;
-  if (!target.isFile()) p.add('ARG_PATH', `--out ${out} is not a regular file`);
-  else if (source.ino !== 0n ? source.dev === target.dev && source.ino === target.ino : realpathSync(input) === realpathSync(out)) {
-    p.add('ARG_PATH', `--out ${out} aliases --coco ${input}; choose a distinct output file`);
+function hasStandaloneHelp(cmd: string, rest: readonly string[]): boolean {
+  if (!KNOWN_COMMANDS.has(cmd)) return false;
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i]!;
+    if (a === '--help') return true;
+    if (a.startsWith('--') && !SWITCH_FLAGS.has(a.slice(2))) i++;
   }
+  return false;
 }
 
 export function main(argv: string[]): number {
@@ -596,7 +554,7 @@ export function main(argv: string[]): number {
   /** retarget --verbose (rig-c/pose#238): a collapsed refusal prints the per-frame lines it stands for before itself. */
   let verbose = false;
   try {
-    if (rest.includes('--help')) {
+    if (hasStandaloneHelp(cmd, rest)) {
       process.stdout.write(HELP);
       return 0;
     }
@@ -612,8 +570,12 @@ export function main(argv: string[]): number {
     }
     if (cmd === 'extract') {
       const f = parseFlags(rest, ['model', 'map', 'animation', 'fps', 'out'], ['loop']);
+      const model = need(f, 'model');
+      const map = need(f, 'map');
+      const animation = need(f, 'animation');
+      const out = need(f, 'out');
       need(f, 'fps');
-      runExtract({ model: need(f, 'model'), map: need(f, 'map'), animation: need(f, 'animation'), fps: num(f, 'fps', 0, n => Number.isFinite(n) && n > 0, 'a positive finite frame rate'), loop: f.has('loop'), out: need(f, 'out') }, l => process.stdout.write(`${l}\n`));
+      runExtract({ model, map, animation, fps: num(f, 'fps', 0, n => n > 0, 'a positive finite frame rate'), loop: f.has('loop'), out }, l => process.stdout.write(`${l}\n`));
       return 0;
     }
     if (cmd === 'clean') {
@@ -622,72 +584,25 @@ export function main(argv: string[]): number {
     }
     if (cmd === 'pelvis') {
       const f = parseFlags(rest, ['pose', 'out', 'frames', 'mode', 'pelvis-keys', 'person'], []);
-      if (f.has('frames') === f.has('pelvis-keys')) throw new Usage(f.has('frames') ? '--frames and --pelvis-keys are both given; the track is read off the frames or taken from the hand keys, so give one' : '--frames <dir> (the picture to read) or --pelvis-keys <file> (the hand override) is required');
-      const mode = f.get('mode') ?? 'silhouette';
-      if (f.has('mode') && f.has('pelvis-keys')) throw new Usage('--mode is given with --pelvis-keys; the mode names a reader of the frames, and the hand keys read none');
-      if (!(PELVIS_MODES as readonly string[]).includes(mode)) throw new Usage(`--mode is "${mode}"; it must be ${PELVIS_MODES.join(' or ')}`);
-      runPelvis({ pose: need(f, 'pose'), out: need(f, 'out'), frames: f.get('frames'), mode: mode as PelvisMode, keys: f.get('pelvis-keys'), person: f.get('person') }, (l) => process.stdout.write(`${l}\n`));
+      runPelvis(buildPelvisArgs(f), (l) => process.stdout.write(`${l}\n`));
       return 0;
     }
     if (cmd === 'convert') {
       const f = parseFlags(rest, ['coco', 'out'], []);
-      const input = need(f, 'coco');
-      const out = need(f, 'out');
-      const p = new Problems();
-      const outDirs = convertPath('--out', out, () => planOutDirs([['--out', out]], p));
-      p.throwIfAny();
-      checkConvertPaths(input, out, p);
-      p.throwIfAny();
-      const source = convertPath('--coco', input, () => readFileSync(input, 'utf8'));
-      const seq = convertCoco17(source, input);
-      const bytes = writePoseSequence(seq);
-      convertPath('--out', out, () => {
-        makeOutDirs(outDirs, (l) => process.stdout.write(`${l}\n`));
-        writeFileSync(out, bytes);
-      });
-      process.stdout.write(`rig-pose convert: ${seq.frames.length} frame(s) of COCO-17 → body-18; wrote ${out}\n`);
+      runConvertFromFlags(f, (l) => process.stdout.write(`${l}\n`));
       return 0;
     }
     if (cmd === 'cloth') {
       const f = parseFlags(rest, ['rig', 'map', 'skirt-slots', 'animation', 'fps', 'frames', 'pose', 'person', 'alpha-min', 'windows', 'out'], []);
-      const out = need(f, 'out');
-      if (f.has('rig') === f.has('frames')) {
-        throw new Usage(f.has('rig') ? '--rig and --frames are both given; measure either a rig (--rig) or isolated PNG frames (--frames), not both' : '--rig <path> (the rig to pose) or --frames <dir> (the skirt PNGs to read) is required');
-      }
-      let windows: ClothArgs['windows'];
-      if (f.has('windows')) {
-        const w = parseWindows(f.get('windows')!);
-        if (typeof w === 'string') throw new Usage(`--windows is "${f.get('windows')}": ${w}; it must be t0-t1[,t0-t1...] in seconds`);
-        windows = w;
-      }
-      if (f.has('rig')) {
-        for (const bad of ['pose', 'person', 'alpha-min']) {
-          if (f.has(bad)) throw new Usage(`--${bad} is given with --rig; --${bad} is a --frames flag`);
-        }
-        const map = need(f, 'map');
-        const rawSlots = need(f, 'skirt-slots');
-        const skirtSlots = rawSlots.split(',').map((s) => s.trim()).filter((s) => s !== '');
-        if (skirtSlots.length === 0) throw new Usage(`--skirt-slots is "${rawSlots}"; it must name one or more slots`);
-        const animation = f.get('animation') ?? 'dance';
-        if (!/^[A-Za-z0-9_.-]+$/.test(animation)) throw new Usage(`--animation is "${animation}"; an animation name here is letters, digits, _ . -`);
-        const fps = num(f, 'fps', 24, (n) => n > 0, 'a number > 0 (frames per second)');
-        runCloth({ kind: 'rig', rig: f.get('rig')!, map, skirtSlots, animation, fps, windows, out }, (l) => process.stdout.write(`${l}\n`));
-        return 0;
-      }
-      for (const bad of ['map', 'skirt-slots', 'animation', 'fps']) {
-        if (f.has(bad)) throw new Usage(`--${bad} is given with --frames; --${bad} is a --rig flag`);
-      }
-      const pose = need(f, 'pose');
-      const alphaMin = num(f, 'alpha-min', 16, (n) => Number.isInteger(n) && n >= 1 && n <= 255, 'a whole number in 1..255');
-      runCloth({ kind: 'frames', frames: f.get('frames')!, pose, person: f.get('person'), alphaMin, windows, out }, (l) => process.stdout.write(`${l}\n`));
+      runCloth(buildClothArgs(f), (l) => process.stdout.write(`${l}\n`));
       return 0;
     }
-    process.stderr.write(`rig-pose: unknown command "${cmd}" — the commands are: pelvis, clean, retarget, convert, compare, cloth, extract\n`);
+    process.stderr.write(`rig-pose: unknown command "${cmd}" — the commands are: extract, pelvis, clean, retarget, convert, compare, cloth\n`);
     return 2;
   } catch (error) {
     let e = error;
     if ((cmd === 'clean' || cmd === 'pelvis') && error instanceof Error && 'syscall' in error && 'path' in error) {
-      const flag = ['--pose', '--pelvis-keys', '--frames'].find(name => {
+      const flag = ['--pose', '--out', '--pelvis-keys', '--frames'].find(name => {
         const i = rest.indexOf(name);
         return i >= 0 && rest[i + 1] === error.path;
       });

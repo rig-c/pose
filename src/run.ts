@@ -4,7 +4,7 @@
  * measure where the rig landed, read the folds (and which no switch covers),
  * and write — only when every check passed.
  */
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { shadeLimit } from './depthshade.ts';
@@ -21,6 +21,8 @@ import { buildInto, gate } from './rigc.ts';
 import { scalePairWarning } from './scalepair.ts';
 import { measureDepthScaleLanding, measureLanding, poseFrames } from './verify.ts';
 import { reductionBoundaries, supportBatches } from './run-boundaries.ts';
+import { replaceBuild } from './run-build.ts';
+import { assertFiniteCameraScale } from './run-camera.ts';
 import { reduceDenseTracks } from './run-dense.ts';
 import { describeFace, describeRun, describeSequence, runLog, segmentClause } from './run-diagnostics.ts';
 import { describeFeet, legBonesOf, shiftText, type StanceUnit } from './run-feet.ts';
@@ -86,13 +88,7 @@ export function runRetarget(a: RetargetArgs, log: (line: string) => void): RunRe
     const solved = solvePose(inputs, g0.build);
     const { rigc, rest, depthFeet, r } = solved;
     if (a.camera !== undefined) {
-      for (const [i, figure] of r.figureScale.frames.entries()) {
-        const cameraScale = seq.camera?.[i]?.s ?? 1;
-        const videoScale = figure.s * cameraScale;
-        if (!Number.isFinite(videoScale)) {
-          throw new Refusal([{ code: 'POSE_CAMERA', text: `--camera ${a.camera} frame ${i}: videoS is ${videoScale} (figure scale ${figure.s} × camera scale ${cameraScale}); expected a finite product` }]);
-        }
-      }
+      assertFiniteCameraScale(a.camera, r.figureScale.frames, seq.camera);
     }
     describeRun(inputs, solved, tell, say);
     // #250: the gate was green without it, so nothing else would say the rig's own animations are not in --out.
@@ -151,10 +147,13 @@ export function runRetarget(a: RetargetArgs, log: (line: string) => void): RunRe
       if (prior === undefined) {
         const lb = legBonesOf(map);
         const side = lb?.r.ankle === ankle ? 'r' : lb?.l.ankle === ankle ? 'l' : null;
-        const legs = (u: number) => (side === null || r.rigLeg === null ? null : u / r.rigLeg[side]);
+        const legs = (u: number) => (side === null || r.rigLeg === null || !Number.isFinite(r.rigLeg[side]) || r.rigLeg[side] <= 0 ? null : u / r.rigLeg[side]);
         const held = support === undefined ? {} : { support: side === null || support[side].size === 0 ? null : { reduce: hip, units: l.tolerance + hip, legLengths: legs(l.tolerance + hip) } };
         // #283: under a per-chain --reduce, the tolerance its leg was reduced within.
         const leg = a.reduceChains === undefined ? {} : { legTolerance: legTolerance(rest, r, ankle, reduceOf!) };
+        if (!Number.isFinite(l.tolerance + by)) {
+          throw new Refusal([{ code: 'REDUCE_TOLERANCE', text: `bone "${l.bone}" has non-finite landing tolerance ${l.tolerance} + ${by}` }]);
+        }
         drift.push({ bone: l.bone, side, plant: l.tolerance, reduce: by, units: l.tolerance + by, legLengths: legs(l.tolerance + by), ...held, ...leg });
       }
       return { ...l, tolerance: l.tolerance + (l.on === 'support' ? hip : by) };
@@ -244,7 +243,16 @@ export function runRetarget(a: RetargetArgs, log: (line: string) => void): RunRe
         idleKeptOut: idle === null ? null : idle.keptOut,
         merged: fragment.map((tr) => ({ track: trackLabel(tr, groups), keys: tr.keys.length })),
         reduce: reduced === null ? null : { tolerance: a.reduce, ...(a.reduceChains === undefined ? {} : { chains: a.reduceChains }), ...(held.length === 0 ? {} : { held }), ...(reduced.unsmoothed === undefined ? {} : { unsmoothed: reduced.unsmoothed }), hipTolerance: a.reduceHip ?? null, rows: reduced.rows, ankleDrift: drift },
-      }, map, { frameTimes: r.times }, f.meshes !== null && doc.slots.length > 0 ? reportRenderDomain(JSON.parse(readFileSync(join(f.frames, '..', 'frames.json'), 'utf8')), a.name) : seamRead.frames === null ? null : reportRenderDomain(seamRead.frames, a.name), {rig:rigSnapshot.identity,map:mapSnapshot.identity,pose:poseSnapshot.identity});
+      }, map, { frameTimes: r.times }, f.meshes !== null && doc.slots.length > 0 ? (() => {
+        const framesPath = join(f.frames, '..', 'frames.json');
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(readFileSync(framesPath, 'utf8'));
+        } catch (err) {
+          throw new Refusal([{ code: 'RENDER_FRAMES', text: `failed to read render frames metadata ${framesPath}: ${err instanceof Error ? err.message : String(err)}` }]);
+        }
+        return reportRenderDomain(parsed, a.name);
+      })() : seamRead.frames === null ? null : reportRenderDomain(seamRead.frames, a.name), {rig:rigSnapshot.identity,map:mapSnapshot.identity,pose:poseSnapshot.identity});
     checkGatedPaths(inputs, g1.build, doc.pages, f.frames);
     if (a.build !== undefined) {
       // Built again where it will live, not copied: rigc's page paths are relative to the build (#18).
@@ -272,39 +280,6 @@ export function runRetarget(a: RetargetArgs, log: (line: string) => void): RunRe
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
-}
-
-/** Keep the previous build recoverable until the replacement and its record are ready. */
-function replaceBuild(out: string, write: (out: string) => void): void {
-  const backup = lstatSync(out, { throwIfNoEntry: false }) === undefined
-    ? null
-    : mkdtempSync(join(dirname(out), '.rig-pose-build-'));
-  const prior = backup === null ? null : join(backup, 'previous');
-  if (backup !== null) {
-    try {
-      renameSync(out, prior!);
-    } catch (error) {
-      rmSync(backup, { recursive: true, force: true });
-      throw error;
-    }
-  }
-  try {
-    write(out);
-  } catch (error) {
-    // On a first build, retain the green model as evidence of what the gate
-    // consumed if the inputs changed. It has no provenance record or report.
-    if (prior === null && error instanceof Refusal && error.problems.some(p => p.code === 'REPORT_INPUTS_CHANGED')) throw error;
-    try {
-      rmSync(out, { recursive: true, force: true });
-      if (prior !== null) renameSync(prior, out);
-    } catch (restoreError) {
-      const original = error instanceof Refusal ? error.problems : [{ code: 'RIG_BUILD', text: String(error) }];
-      throw new Refusal([...original, { code: 'ARG_PATH', text: `--build ${out}: could not roll back the failed build${prior === null ? '' : `; the previous build is at ${prior}`}: ${String(restoreError)}` }]);
-    }
-    if (backup !== null) rmSync(backup, { recursive: true, force: true });
-    throw error;
-  }
-  if (backup !== null) rmSync(backup, { recursive: true, force: true });
 }
 
 /**
