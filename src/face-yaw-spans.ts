@@ -1,5 +1,5 @@
 import { BODY_TURN_DEG, type BodyReading, type YawSetSwitch } from './face-model.ts';
-import { median } from './face-stats.ts';
+import { safeMedian } from './face-stats.ts';
 
 /** Complete the active mask after hysteresis and count the transitions inside the clip. */
 export function yawSetSpans(
@@ -34,14 +34,8 @@ export function yawSetSpans(
   return { spans, swaps };
 }
 
-/** Even-sized samples may overflow the sum of the middle widths before the division by two. */
-function medianWidth(widths: readonly number[]): number {
-  const m = median(widths);
-  return m === Infinity ? 2 * median(widths.map(w => w / 2)) : m;
-}
-
 export function standingWidth(widths: readonly number[]): number {
-  return Math.max(1e-6, Math.min(medianWidth(widths.slice(0, 48)), medianWidth(widths)));
+  return Math.max(1e-6, Math.min(safeMedian(widths.slice(0, 48)), safeMedian(widths)));
 }
 
 export function bodyTurnSpans(yaw: readonly number[]): Pick<BodyReading, 'framesOver45' | 'over45'> {

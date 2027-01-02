@@ -11,6 +11,12 @@ export function median(xs: readonly number[]): number {
   return s.length % 2 === 1 ? s[m]! : (s[m - 1]! + s[m]!) / 2;
 }
 
+/** Even-sized samples can overflow `a + b` before dividing by 2. */
+export function safeMedian(xs: readonly number[]): number {
+  const m = median(xs);
+  return Math.abs(m) === Infinity ? 2 * median(xs.map((v) => v / 2)) : m;
+}
+
 export function spanOf(xs: readonly number[]): FaceSpan {
   let min = Infinity;
   let max = -Infinity;
