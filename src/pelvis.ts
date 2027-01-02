@@ -83,12 +83,12 @@ export function withPelvis(seq: PoseSequence, person: string, tilt: ReadonlyArra
       }
     }
   }
-  const result = attachTrack(seq, person, tilt, source);
-  for (const [i, value] of tilt.entries()) {
+  for (let i = 0; i < tilt.length; i++) {
     if (!Object.hasOwn(tilt, i)) throw new Error(`PELVIS_TRACK: frame ${i} tilt is inherited, expected an explicit reading or null`);
+    const value = tilt[i]!;
     if (value !== null && (value <= -180 || value > 180)) throw new Error(`PELVIS_TRACK: frame ${i} tilt is ${value}, expected degrees in (-180, 180] or null`);
   }
-  return result;
+  return attachTrack(seq, person, tilt, source);
 }
 
 export { PELVIS_MODES, type PelvisMode, PELVIS_KEYS_SPEC, FIGURE_DIFF, GARMENT_DIFF, HOLD, DITHER_RADIUS, MAX_TILT, MIN_COVER, MAX_RMS, ARM_RADIUS, MIN_SPAN, CLIMB_SPREAD, MAX_CLOTH, CUE_SPREAD, LEG_AT, LEAVE, type Reading, type CueTilts, type CueDetail } from './pelvis-frame.ts';
@@ -103,10 +103,12 @@ function tiltOf(m: number, rHip: Pt, lHip: Pt): number {
 /** An in-frame midpoint alone cannot bound the area searched by a hip-width patch. */
 function readingRegion(plate: Plate, joints: Partial<Record<Body18, Joint>>) {
   // pelvisRegion scans the border before fitting. Never sample past the pixel buffer.
+  if (!Object.hasOwn(plate, 'width') || !Object.hasOwn(plate, 'height') || !Object.hasOwn(plate, 'data')) {
+    return { kind: 'unreadable plate', why: `plate lacks its own width, height, or data fields; expected its own positive integer dimensions and four RGBA bytes per pixel` };
+  }
   const { width, height, data } = plate;
   const bytes = width * height * 4;
-  if (!Object.hasOwn(plate, 'width') || !Object.hasOwn(plate, 'height') || !Object.hasOwn(plate, 'data')
-      || !Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0
+  if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0
       || !Number.isSafeInteger(bytes) || !(data instanceof Uint8Array) || data.length !== bytes) {
     return { kind: 'unreadable plate', why: `plate ${width}×${height} has ${data?.length ?? 'no'} bytes; expected its own positive integer dimensions and four RGBA bytes per pixel` };
   }
@@ -157,20 +159,39 @@ export function readBelowCover(plate: Plate, joints: Partial<Record<Body18, Join
 function waistband(f: Frame, c: Pt, span: number, x0: number, x1: number, cols: number, rHip: Pt, lHip: Pt, out?: { fit?: { m: number; q: number } }): Reading {
   // The garment's colour: the median over the unmasked pixels of a patch at the hips' midpoint (or below it), as they are or through the window mean.
   const r = Math.max(2, 0.3 * span);
+  const r2 = r * r;
   const raw = (x: number, y: number): RGB | null => f.rgb(x, y);
-  const mean = meanOf(f);
+  let meanFn: ((x: number, y: number) => RGB | null) | undefined;
+  const getMean = () => (meanFn ??= meanOf(f));
   const patchAt = (cy: number, colour: (x: number, y: number) => RGB | null): { g: RGB; holds: boolean } | null => {
     const patch: RGB[] = [];
-    for (let y = Math.floor(cy - r); y <= Math.ceil(cy + r); y++) {
-      for (let x = Math.floor(c[0] - r); x <= Math.ceil(c[0] + r); x++) {
-        if (x < 0 || y < 0 || x >= f.w || y >= f.h || Math.hypot(x - c[0], y - cy) > r || f.masked(x, y)) continue;
+    const rs: number[] = [];
+    const gs: number[] = [];
+    const bs: number[] = [];
+    const yLo = Math.max(0, Math.floor(cy - r));
+    const yHi = Math.min(f.h - 1, Math.ceil(cy + r));
+    const xLo = Math.max(0, Math.floor(c[0] - r));
+    const xHi = Math.min(f.w - 1, Math.ceil(c[0] + r));
+    for (let y = yLo; y <= yHi; y++) {
+      const dy = y - cy;
+      const dy2 = dy * dy;
+      for (let x = xLo; x <= xHi; x++) {
+        const dx = x - c[0];
+        if (dx * dx + dy2 > r2 || f.masked(x, y)) continue;
         const p = colour(x, y);
-        if (p !== null) patch.push(p);
+        if (p !== null) {
+          patch.push(p);
+          rs.push(p[0]);
+          gs.push(p[1]);
+          bs.push(p[2]);
+        }
       }
     }
     if (patch.length === 0) return null;
-    const g: RGB = [0, 1, 2].map((k) => median(patch.map((p) => p[k]!))) as RGB;
-    return { g, holds: patch.filter((p) => diff(p, g) <= GARMENT_DIFF).length >= HOLD * patch.length };
+    const g: RGB = [median(rs), median(gs), median(bs)];
+    let kept = 0;
+    for (let i = 0; i < patch.length; i++) if (diff(patch[i]!, g) <= GARMENT_DIFF) kept++;
+    return { g, holds: kept >= HOLD * patch.length };
   };
   const mid = patchAt(c[1], raw);
   if (mid === null) return { kind: 'hips behind a forearm', why: 'the hips\' midpoint is covered by a forearm; no garment colour to read' };
@@ -178,7 +199,7 @@ function waistband(f: Frame, c: Pt, span: number, x0: number, x1: number, cols: 
   let found: { g: RGB; below: number; isMean: boolean } | null = null;
   for (const below of [0, r, 2 * r]) {
     for (const isMean of [false, true]) {
-      const pa = below === 0 && !isMean ? mid : patchAt(c[1] + below, isMean ? mean : raw);
+      const pa = below === 0 && !isMean ? mid : patchAt(c[1] + below, isMean ? getMean() : raw);
       if (pa !== null && pa.holds && diff(pa.g, f.bg) > FIGURE_DIFF) {
         found = { g: pa.g, below, isMean };
         break;
@@ -192,8 +213,8 @@ function waistband(f: Frame, c: Pt, span: number, x0: number, x1: number, cols: 
   const below = found?.below ?? 0;
   if (diff(g, f.bg) <= FIGURE_DIFF) return { kind: 'no garment over the hips', why: `the colour at the hips' midpoint (${g.map((v) => v.toFixed(0)).join(', ')}) is the background's (${f.bg.map((v) => v.toFixed(0)).join(', ')})` };
   const top = Math.max(0, Math.floor(c[1] - 1.5 * span));
-  const bottom = Math.floor(c[1] + below);
-  const colourAt = isMean ? mean : raw;
+  const bottom = Math.min(f.h - 1, Math.floor(c[1] + below));
+  const colourAt = isMean ? getMean() : raw;
   const garment = (x: number, y: number) => {
     if (y >= f.h) return false;
     const p = colourAt(x, y);
@@ -220,7 +241,8 @@ function waistband(f: Frame, c: Pt, span: number, x0: number, x1: number, cols: 
   const fit = fitLine(tops);
   if (fit === null) return { kind: 'no line', why: 'the garment\'s top edge does not fit a line (fewer than three columns)' };
   if (fit.rms > MAX_RMS) return { kind: 'not a straight waistband', why: `the garment's top edge lies ${fit.rms.toFixed(2)} px from its line (root mean square > ${MAX_RMS}); not a straight waistband` };
-  if (Math.abs(Math.atan(fit.m)) * (180 / Math.PI) > 45) return { kind: 'waistband too steep', why: `the garment's top edge runs ${(Math.atan(fit.m) * (180 / Math.PI)).toFixed(1)}° from level; a waistband is within 45°` };
+  const angleDeg = Math.atan(fit.m) * (180 / Math.PI);
+  if (Math.abs(angleDeg) > 45) return { kind: 'waistband too steep', why: `the garment's top edge runs ${angleDeg.toFixed(1)}° from level; a waistband is within 45°` };
   const off = notTheBand(f, fit, tops, top, colourAt);
   if (off !== null) return off;
   if (out !== undefined) out.fit = { m: fit.m, q: fit.q };

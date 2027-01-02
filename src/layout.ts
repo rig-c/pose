@@ -99,7 +99,10 @@ export function readLayout(rig: string): Layout | null {
     const want = hashOf('sets', 'sets.json');
     if (want !== null) {
       if (!existsSync(setsPath)) p.add('LAYOUT_SETS_SHA', `${path} is bound to sets.json sha256 ${want}, and there is no ${setsPath}`);
-      else if (sha(readFileSync(setsPath)) !== want) p.add('LAYOUT_SETS_SHA', `${path} is bound to sets.json sha256 ${want}, and ${setsPath} is ${sha(readFileSync(setsPath))}: the layout was written for other set bytes`);
+      else {
+        const have = sha(readFileSync(setsPath));
+        if (have !== want) p.add('LAYOUT_SETS_SHA', `${path} is bound to sets.json sha256 ${want}, and ${setsPath} is ${have}: the layout was written for other set bytes`);
+      }
     }
   } else if (existsSync(setsPath)) p.add('LAYOUT_SETS_SHA', `${path} is bound to no sets.json, and ${setsPath} is beside the rig: the layout was written for a rig without those sets`);
   const rigDoc = parseJson(rigBytes.toString('utf8'), rig, 'RIG_JSON');
@@ -131,24 +134,29 @@ export function readLayout(rig: string): Layout | null {
 
 /** Each placement's adjacency, read again in the rig's compiled draw order: problems by name (the producer's word is not taken). */
 function adjacencyProblems(p: Problems, layout: Layout, names: readonly string[], pelvis: ReadonlySet<string>): void {
+  const indexOf = new Map<string, number>();
+  for (let i = 0; i < names.length; i++) indexOf.set(names[i]!, i);
   const seen = new Map<string, LayoutPlacement>();
   for (const pl of layout.placements) {
     const where = `${layout.path}: ${groupName(pl)} ${pl.before !== undefined ? `before ${targetText(pl.before)}` : `after ${targetText(pl.after!)}`}`;
-    const idx = (ns: readonly string[]) => ns.map((n) => names.indexOf(n));
-    const [s, t] = [idx(pl.slots), idx(pl.target_slots)];
-    const run = (ix: number[]) => ix.every((v, i) => v >= 0 && (i === 0 || v === ix[i - 1]! + 1));
-    const missing = [...pl.slots, ...pl.target_slots].filter((n) => !names.includes(n));
+    const s = pl.slots.map((n) => indexOf.get(n) ?? -1);
+    const t = pl.target_slots.map((n) => indexOf.get(n) ?? -1);
+    const run = (ix: number[]) => ix.length > 0 && ix.every((v, i) => v >= 0 && (i === 0 || v === ix[i - 1]! + 1));
+    const sRun = run(s);
+    const tRun = run(t);
+    const missing = [...pl.slots, ...pl.target_slots].filter((n) => !indexOf.has(n));
+    const targetIsPelvis = pl.target_slots.every((x) => pelvis.has(x));
     if (missing.length > 0) p.add('LAYOUT_ADJACENCY', `${where}: slot(s) ${missing.map((n) => `"${n}"`).join(', ')} are not in the rig's draw order`);
-    else if (!run(s) || !run(t)) p.add('LAYOUT_ADJACENCY', `${where}: its ${run(s) ? 'target' : 'group'} slots (${(run(s) ? pl.target_slots : pl.slots).join(', ')}) are not one unbroken run of the rig's draw order`);
+    else if (!sRun || !tRun) p.add('LAYOUT_ADJACENCY', `${where}: its ${sRun ? 'target' : 'group'} slots (${(sRun ? pl.target_slots : pl.slots).join(', ')}) are not one unbroken run of the rig's draw order`);
     else if (pl.before !== undefined ? s[s.length - 1]! + 1 !== t[0] : t[t.length - 1]! + 1 !== s[0]) {
       // #431: only an explicitly bound hip-line target may be separated from its forearm.
       // The declared setup side must still be true; no other adjacency rule is relaxed.
       const separated = pl.before !== undefined ? s[s.length - 1]! < t[0]! : t[t.length - 1]! < s[0]!;
-      if (!separated || !pl.target_slots.every((n) => pelvis.has(n))) p.add('LAYOUT_ADJACENCY', `${where}: the group is not drawn immediately ${pl.before !== undefined ? 'before' : 'after'} its target in the rig's draw order`);
+      if (!separated || !targetIsPelvis) p.add('LAYOUT_ADJACENCY', `${where}: the group is not drawn immediately ${pl.before !== undefined ? 'before' : 'after'} its target in the rig's draw order`);
     }
     for (const n of [...pl.slots, ...pl.target_slots]) {
       const other = seen.get(n);
-      const sharedPelvis = other !== undefined && pl.target_slots.includes(n) && other.target_slots.includes(n) && !pl.slots.includes(n) && !other.slots.includes(n) && sameList(pl.target_slots, other.target_slots) && pl.target_slots.every((x) => pelvis.has(x));
+      const sharedPelvis = other !== undefined && targetIsPelvis && pl.target_slots.includes(n) && other.target_slots.includes(n) && !pl.slots.includes(n) && !other.slots.includes(n) && sameList(pl.target_slots, other.target_slots);
       if (other !== undefined && !sharedPelvis) p.add('LAYOUT_ADJACENCY', `${where}: slot "${n}" is also in ${groupName(other)}; placements are disjoint except for an identical hip-line target`);
       else seen.set(n, pl);
     }
@@ -168,13 +176,15 @@ export function bindingProblems(layout: Layout | null, bindings: readonly Layout
     if (bindings !== undefined) p.add('LAYOUT_MISSING', `${map} binds ${bindings.map(groupName).join(', ')} in "layout", and there is no ${join(dirname(rig), LAYOUT_FILE)} beside ${rig} (rig-parts rig writes it where the config declares a limb layout); a binding with no placement is not read`);
     return p;
   }
-  const bound = (pl: LayoutPlacement) => bindings?.find((b) => b.limb === pl.limb && sameList(b.parts, pl.parts));
+  const bindingByKey = new Map<string, LayoutBinding>();
+  for (const b of bindings ?? []) bindingByKey.set(groupName(b), b);
+  const placementKeys = new Set(layout.placements.map(groupName));
   for (const pl of layout.placements) {
-    if (bound(pl) !== undefined) continue;
+    if (bindingByKey.has(groupName(pl))) continue;
     p.add('LAYOUT_UNBOUND', `${layout.path} places ${groupName(pl)} ${pl.before !== undefined ? `before ${targetText(pl.before)}` : `after ${targetText(pl.after!)}`}, and ${map} binds no depth source for it: --draw-order depth keys a group only by the source its map names — add { "limb": "${pl.limb}", "parts": ${JSON.stringify(pl.parts)}, "depth": ${LAYOUT_DEPTHS.map((d) => `"${d}"`).join(' | ')}, "against": "trunk" } to the map's "layout"; no source is taken from a name, a nearest bone or a zero depth`);
   }
   for (const b of bindings ?? []) {
-    if (!layout.placements.some((pl) => pl.limb === b.limb && sameList(pl.parts, b.parts))) p.add('LAYOUT_BINDING_UNKNOWN', `${map} "layout" binds ${groupName(b)}, and ${layout.path} has no such placement (it places ${layout.placements.map(groupName).join(', ') || 'none'})`);
+    if (!placementKeys.has(groupName(b))) p.add('LAYOUT_BINDING_UNKNOWN', `${map} "layout" binds ${groupName(b)}, and ${layout.path} has no such placement (it places ${layout.placements.map(groupName).join(', ') || 'none'})`);
   }
   return p;
 }
@@ -189,9 +199,11 @@ export function resolveGroups(layout: Layout, bindings: readonly LayoutBinding[]
   const names = order.map((s) => s.name);
   const { boneOf, owner, pelvisSlots } = layoutBones(map, rest, order);
   adjacencyProblems(p, layout, names, pelvisSlots);
+  const bindingByKey = new Map<string, LayoutBinding>();
+  for (const b of bindings) bindingByKey.set(groupName(b), b);
   const groups: Resolved[] = [];
   for (const pl of layout.placements) {
-    const b = bindings.find((x) => x.limb === pl.limb && sameList(x.parts, pl.parts))!;
+    const b = bindingByKey.get(groupName(pl))!;
     const where = `${groupName(pl)} (bound to ${b.depth} against the ${b.against})`;
     const seg = segmentBone(map, b.depth);
     if (seg === null) {
@@ -230,8 +242,9 @@ export function keyGroups(legs: DrawOrderReading, resolved: readonly Resolved[],
   for (const r of resolved) {
     const { tie, z } = groupDepth(r, track, depth, problems);
     // Preserve adjacent chest semantics; only an explicit pelvis target holds undecided depths (#434).
-    const chest = z.map((v): 'front' | 'back' | null => (v === null || tie === null ? null : v > 0 && v >= tie ? 'front' : 'back'));
-    const state = r.pelvis ? holdPelvisOrder(z, tie, r.group.setup === 'after' ? 'front' : 'back', loop) : chest;
+    const state = r.pelvis
+      ? holdPelvisOrder(z, tie, r.group.setup === 'after' ? 'front' : 'back', loop)
+      : z.map((v): 'front' | 'back' | null => (v === null || tie === null ? null : v > 0 && v >= tie ? 'front' : 'back'));
     const { offsets, report } = groupFrames(r, state, z, tie);
     states.push(state);
     perFrame.push(offsets);

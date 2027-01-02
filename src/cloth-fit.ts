@@ -2,7 +2,7 @@ import { median, CLOTH } from './compare.ts';
 import { Refusal, Problems } from './problems.ts';
 import { readClothForFit, referenceWindows, scoreWindows } from './cloth-fit-windows.ts';
 import { fitCandidates, selectFit, type EvaluatedCandidate } from './cloth-fit-candidates.ts';
-import type { FitSkirtPhysicsOptions, ClothFitResult, Pt } from './cloth-types.ts';
+import type { FitSkirtPhysicsOptions, ClothFitResult } from './cloth-types.ts';
 import type { CompiledDocument, RawPose } from '@rig-c/core/core';
 import { poseRawAnimationEach, physicsClockStep } from '@rig-c/core/core';
 import type { JointMap } from './map.ts';
@@ -32,6 +32,10 @@ export function fitSkirtPhysics(
   const ref = readClothForFit(refText, refWhere);
   const p = new Problems();
   const windows = opts.windows !== undefined && opts.windows.length > 0 ? opts.windows : ref.windows;
+  if (!Array.isArray(windows)) {
+    p.add('CLOTH_FIT_WINDOWS', `${refWhere}: windows must be an array of named time intervals`);
+    p.throwIfAny();
+  }
   if (windows.length === 0) {
     p.add(
       'CLOTH_FIT_WINDOWS',
@@ -114,6 +118,12 @@ export function fitSkirtPhysics(
   let renStroke: number = CLOTH.stroke;
 
   const evaluated: EvaluatedCandidate[] = [];
+  const skirtLabel = skirtSlots.join(', ');
+  const bones = new Map<string, RawPose['bones'][number]>();
+  const round5 = (v: number): number => {
+    const r = Number(v.toFixed(5));
+    return Object.is(r, -0) ? 0 : r;
+  };
 
   for (const def of candidateDefs) {
     const docCandidate = withTimelines(def);
@@ -147,7 +157,7 @@ export function fitSkirtPhysics(
       {},
       'animation',
       (pose, i) => {
-        const bones = new Map<string, RawPose['bones'][number]>();
+        bones.clear();
         for (const bone of pose.bones) bones.set(bone.name, bone);
         if (def.candidate === 0) {
           const pr = pointAt(bones, lengths, rSpec);
@@ -155,10 +165,8 @@ export function fitSkirtPhysics(
           if (pr === null || pl === null) {
             throw new Refusal([{ code: 'CLOTH_HIP', text: `frame ${i} (t=${(i / fps).toFixed(3)}s): hip point ${pr === null ? `"${rSpec}"` : `"${lSpec}"`} could not be posed` }]);
           }
-          const rHip: Pt = [pr[0], -pr[1]];
-          const lHip: Pt = [pl[0], -pl[1]];
-          const x = 0.5 * (rHip[0] + lHip[0]);
-          const width = Math.hypot(lHip[0] - rHip[0], lHip[1] - rHip[1]);
+          const x = 0.5 * (pr[0] + pl[0]);
+          const width = Math.hypot(pl[0] - pr[0], pr[1] - pl[1]);
           if (!Number.isFinite(x) || !Number.isFinite(width)) {
             throw new Refusal([{ code: 'CLOTH_HIP', text: `frame ${i} (t=${i / fps}s): hip points "${rSpec}" and "${lSpec}" give midpoint x ${x} and width ${width}; required finite measurements` }]);
           }
@@ -173,13 +181,17 @@ export function fitSkirtPhysics(
           const b = bones.get(record.bone);
           if (b === undefined) continue;
           const parent = b.parent ? bones.get(b.parent) : undefined;
-          const relDeg = wrap(b.rotationX - (parent?.rotationX ?? 0));
+          const diffDeg = b.rotationX - (parent?.rotationX ?? 0);
+          if (!Number.isFinite(diffDeg)) {
+            throw new Refusal([{ code: 'CLOTH_GEOMETRY', text: `${opts.rigWhere}, candidate #${def.candidate}, frame ${i}: bone "${record.bone}" has non-finite relative rotation ${diffDeg}°` }]);
+          }
+          const relDeg = wrap(diffDeg);
           const dev = Math.abs(wrap(relDeg - (setupRelDegByBone.get(record.bone) ?? 0)));
           if (dev > maxLinkDeg) maxLinkDeg = dev;
         }
 
         const { triangles, vertices } = poseSkirtFrame(pose, slotSet);
-        const m = measureSkirtTriangles(triangles, vertices, 'lower', `${opts.rigWhere}, candidate #${def.candidate}, frame ${i} (t=${i / fps}s), slot(s) ${skirtSlots.join(', ')}`);
+        const m = measureSkirtTriangles(triangles, vertices, 'lower', `${opts.rigWhere}, candidate #${def.candidate}, frame ${i} (t=${i / fps}s), slot(s) ${skirtLabel}`);
         if (m === null) {
           throw new Refusal([{ code: 'CLOTH_EMPTY_FRAME', text: `frame ${i} (t=${(i / fps).toFixed(3)}s): slot(s) ${skirtSlots.map((s) => `"${s}"`).join(', ')} drew no vertices` }]);
         }
@@ -216,7 +228,7 @@ export function fitSkirtPhysics(
       if (!Number.isFinite(rigHipWidth) || !Number.isFinite(originX)) {
         throw new Refusal([{ code: 'CLOTH_HIP', text: `${opts.rigWhere}: median hip width ${rigHipWidth}, median hip x ${originX}; required finite normalization values` }]);
       }
-      hipSeries = rawHipX.map((x) => Number(((x - originX) / rigHipWidth).toFixed(5)));
+      hipSeries = rawHipX.map((x) => round5((x - originX) / rigHipWidth));
       renStroke =
         ref.unit === 'picture px' && opts.retargetScale !== undefined && opts.retargetScale !== null
           ? (CLOTH.stroke * ref.hipWidth * opts.retargetScale) / rigHipWidth
@@ -226,7 +238,7 @@ export function fitSkirtPhysics(
       }
     }
 
-    const hemSeries = rawHemMidWorld.map((x) => Number(((x - originX) / rigHipWidth).toFixed(5)));
+    const hemSeries = rawHemMidWorld.map((x) => round5((x - originX) / rigHipWidth));
     const badFrame = hemSeries.findIndex((hem, i) => !Number.isFinite(hem) || !Number.isFinite(hipSeries[i]));
     if (badFrame >= 0) {
       throw new Refusal([{ code: 'CLOTH_GEOMETRY', text: `${opts.rigWhere}, candidate #${def.candidate}, frame ${badFrame}: normalized hip x ${hipSeries[badFrame]} and hem x ${hemSeries[badFrame]}; required finite coordinates` }]);
@@ -259,11 +271,19 @@ function checkedCandidates(
 ) {
   const p = new Problems();
   const grid = opts.grid ?? SKIRT_PHYSICS_GRID;
+  if (!Array.isArray(grid)) {
+    p.add('CLOTH_FIT_CONSTRAINTS', `${opts.rigWhere}: physics grid must be an array`);
+    p.throwIfAny();
+  }
   const links = new Set<'root' | 'lower'>(discovered.map(d => d.link === 0 ? 'root' : 'lower'));
   for (let i = 0; i < grid.length; i++) {
     const entry = grid[i];
     if (!Object.hasOwn(grid, i) || entry == null) {
       p.add('CLOTH_FIT_CONSTRAINTS', `${opts.rigWhere}: candidate #${i + 1} is missing; expected a physics grid entry`);
+      continue;
+    }
+    if (!Object.hasOwn(entry, 'family')) {
+      p.add('CLOTH_FIT_CONSTRAINTS', `${opts.rigWhere}: candidate #${i + 1} lacks its own family value`);
       continue;
     }
     for (const link of links) {
