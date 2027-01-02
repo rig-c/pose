@@ -50,8 +50,19 @@ function unwrapBridgeGap(
       if (!Number.isFinite(d0World) || !Number.isFinite(d1World)) continue;
       if (pd0 !== undefined && !Number.isFinite(pd0)) continue;
       if (pd1 !== undefined && !Number.isFinite(pd1)) continue;
+      if (parentTg !== undefined && (pd0 === undefined || pd1 === undefined)) continue;
+      const i0 = sw0.frames[1];
+      const i1 = sw1.frames[0];
+      if (!Number.isInteger(i0) || !Number.isInteger(i1) || i0 < 0 || i1 < i0 || i1 >= tg.length) continue;
+      if (parentTg !== undefined && i1 >= parentTg.length) continue;
       const jointAngle = (i: number): number => {
-        if (parentTg === undefined) return tg[i]!;
+        if (parentTg === undefined) {
+          const val = tg[i];
+          if (val === undefined || !Number.isFinite(val)) {
+            throw new Refusal([{ code: 'POSE_TARGET', text: `bone "${b}" frame ${i} has non-finite target ${val} during gesture bridge unwrap` }]);
+          }
+          return val;
+        }
         const diff = tg[i]! - parentTg[i]!;
         if (!Number.isFinite(diff)) {
           throw new Refusal([{ code: 'POSE_TARGET', text: `bone "${b}" frame ${i} has non-finite local angle diff ${tg[i]} - ${parentTg[i]} during gesture bridge unwrap` }]);
@@ -60,8 +71,6 @@ function unwrapBridgeGap(
       };
       const d0 = pd0 !== undefined ? wrap(d0World - pd0) : d0World;
       const d1 = pd1 !== undefined ? wrap(d1World - pd1) : d1World;
-      const i0 = sw0.frames[1];
-      const i1 = sw1.frames[0];
       const startA = jointAngle(i0);
       const endA = jointAngle(i1);
       const unwrapped: number[] = [startA];
@@ -69,6 +78,9 @@ function unwrapBridgeGap(
         unwrapped.push(unwrapped[unwrapped.length - 1]! + wrap(jointAngle(i) - jointAngle(i - 1)));
       }
       const totalTurn = unwrapped[unwrapped.length - 1]! - startA;
+      if (!Number.isFinite(totalTurn)) {
+        throw new Refusal([{ code: 'POSE_TARGET', text: `bone "${b}" unwrap total turn ${totalTurn} is non-finite` }]);
+      }
       const shortTurn = wrap(endA - startA);
       let invertsBetween = false;
       for (let i = g0; i <= g1; i++) {
@@ -122,6 +134,15 @@ export function bridgeGestureGroup(
   for (const s of layer.touched) {
     if (!shown.has(s)) shown.set(s, new Array<string | null>(n).fill(slots.get(s)!.setup));
   }
+  const slotsByChain = new Map<string, string[]>();
+  for (const [s, sc] of layer.slotChain) {
+    let list = slotsByChain.get(sc);
+    if (list === undefined) {
+      list = [];
+      slotsByChain.set(sc, list);
+    }
+    list.push(s);
+  }
   const bridgeInput = { map, targets, times, opts, byChain, distances, hyst, n };
   // #187 Rule 3: in a one-sided gesture set, an arm whose wrist the scan places behind the torso keeps its previous behind-the-torso set and angles.
   const heldBehindOnSwitch = new Map<number, Set<string>>();
@@ -146,14 +167,14 @@ export function bridgeGestureGroup(
         c.bones.every((b) => {
           const curA = ownValue(set.drawn, b);
           const prevA = ownValue(prevSet.drawn, b);
-          return curA !== undefined && prevA !== undefined && Number.isFinite(curA) && Number.isFinite(prevA);
+          return curA !== undefined && prevA !== undefined && Number.isFinite(curA) && Number.isFinite(prevA) && Number.isFinite(curA - prevA);
         }) &&
         c.bones.reduce((s, b) => s + Math.abs(wrap(set.drawn[b]! - prevSet.drawn[b]!)), 0) / c.bones.length <= opts.switchTolerance;
       if (!keyNearPrev) continue;
       const ho = opts.handOffsets?.get(cn);
       if (ho === undefined) continue;
       const [f0, f1] = sw.frames;
-      if (f0 < 0 || f1 < f0 || f1 >= ho.length) {
+      if (!Number.isInteger(f0) || !Number.isInteger(f1) || f0 < 0 || f1 < f0 || f1 >= ho.length) {
         throw new Refusal([{ code: 'SWITCH_REPORT', text: `set "${sw.set}" chain "${cn}" frames [${f0}, ${f1}] outside handOffsets [0, ${ho.length - 1}]` }]);
       }
       const ys: number[] = [];
@@ -178,22 +199,27 @@ export function bridgeGestureGroup(
       }
       setHeld.add(cn);
       const cArr = cClamp.get(cn)!;
+      const chainSlots = slotsByChain.get(cn) ?? [];
       for (let i = f0; i <= f1; i++) {
         if (blocked[i]) continue;
         cArr[i] = prevSet;
-        for (const [s, sc] of layer.slotChain) {
-          if (sc === cn && shown.has(s)) { shown.get(s)![i] = ownValue(prevSet.slots, s) ?? null; markSet(s, i, prevSet.name); }
+        for (const s of chainSlots) {
+          if (shown.has(s)) { shown.get(s)![i] = ownValue(prevSet.slots, s) ?? null; markSet(s, i, prevSet.name); }
         }
       }
     }
   }
-  const frontOthersCache = new Map<string, AlternateSet[]>();
+  const frontOthersCache = new WeakMap<AlternateSet, WeakMap<AlternateSet, AlternateSet[]>>();
   const frontOthers = (set0: AlternateSet, set1: AlternateSet): AlternateSet[] => {
-    const key = `${set0.name}\0${set1.name}`;
-    let cached = frontOthersCache.get(key);
+    let inner = frontOthersCache.get(set0);
+    if (inner === undefined) {
+      inner = new WeakMap();
+      frontOthersCache.set(set0, inner);
+    }
+    let cached = inner.get(set1);
     if (cached === undefined) {
       cached = group.filter((a) => layer.isFront(a) && a !== set0 && a !== set1);
-      frontOthersCache.set(key, cached);
+      inner.set(set1, cached);
     }
     return cached;
   };

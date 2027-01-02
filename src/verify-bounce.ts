@@ -73,6 +73,7 @@ export function measureBounce(
       const rigEyesNeck: number[] = [];
       const rigEyeHead: number[] = [];
       for (let i = sp.frames[0]; i <= sp.frames[1]; i++) {
+        if (i < 0 || i >= posed.length) continue;
         const b = posed[i]!;
         const rh = at(i, 'r_hip');
         const lh = at(i, 'l_hip');
