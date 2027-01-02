@@ -81,12 +81,13 @@ describe('#187: gesture sets switch both arms on one frame t_switch, keep the sh
     const d = mkdtempSync(join(MUTANTS, 'm187-r1-'));
     try {
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
-      const path = join(d, 'src', 'switch-layering.ts');
-      const src = readFileSync(path, 'utf8');
+      const path = join(d, 'src', 'switch.ts');
+      const target = join(d, 'src', 'switch-layering.ts');
+      const src = readFileSync(target, 'utf8');
       const from = 'if (setupSlots.every((s) => a.slots[s] !== undefined && a.slots[s] !== slots.get(s)?.setup)) return true;';
       expect(src.split(from)).toHaveLength(2);
-      writeFileSync(path, src.replace(from, 'if (false) return true;'));
-      const mod = (await import(join(d, 'src', 'switch.ts'))) as { selectSwitches: typeof selectSwitches };
+      writeFileSync(target, src.replace(from, 'if (false) return true;'));
+      const mod = (await import(path)) as { selectSwitches: typeof selectSwitches };
       const swMut = mod.selectSwitches(map, new Map([['arm_r0', [...armR]], ['arm_l0', [...armL]]]), times, times[n - 1]!, slots, opts);
       const baseFrames = swMut.shown.get('forearm_r')!.map((v, i) => (v === 'forearm_r' ? i : -1)).filter((i) => i >= 0);
       console.log(`  mutant "#187 Rule 1 (no setup-slot replacement in isChainBehindBase)": base forearm_r frames = ${baseFrames.join(', ')}`);
@@ -127,12 +128,13 @@ describe('#187: gesture sets switch both arms on one frame t_switch, keep the sh
     const d = mkdtempSync(join(MUTANTS, 'm187-r2-'));
     try {
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
-      const path = join(d, 'src', 'switch-bridge-gesture.ts');
-      const src = readFileSync(path, 'utf8');
+      const path = join(d, 'src', 'switch.ts');
+      const target = join(d, 'src', 'switch-bridge-gesture.ts');
+      const src = readFileSync(target, 'utf8');
       const from = 'if (Math.abs(totalTurn) > 180 && Math.abs(totalTurn - shortTurn) > 1e-6 && invertsBetween && Math.abs(shortTurn) <= 150) {';
       expect(src.split(from)).toHaveLength(2);
-      writeFileSync(path, src.replace(from, 'if (false && Math.abs(totalTurn) > 180) {'));
-      const mod = (await import(join(d, 'src', 'switch.ts'))) as { selectSwitches: typeof selectSwitches };
+      writeFileSync(target, src.replace(from, 'if (false && Math.abs(totalTurn) > 180) {'));
+      const mod = (await import(path)) as { selectSwitches: typeof selectSwitches };
       const mutTargets = new Map<string, number[]>([
         ['arm_r0', [...armR]],
         ['arm_l0', [...armL]],
@@ -173,12 +175,13 @@ describe('#187: gesture sets switch both arms on one frame t_switch, keep the sh
     const d = mkdtempSync(join(MUTANTS, 'm187-r3-'));
     try {
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
-      const path = join(d, 'src', 'switch-bridge-gesture.ts');
-      const src = readFileSync(path, 'utf8');
+      const path = join(d, 'src', 'switch.ts');
+      const target = join(d, 'src', 'switch-bridge-gesture.ts');
+      const src = readFileSync(target, 'utf8');
       const from = 'if (!(medDy > 0.5 && inward)) continue;';
       expect(src.split(from)).toHaveLength(2);
-      writeFileSync(path, src.replace(from, 'if (true) continue;'));
-      const mod = (await import(join(d, 'src', 'switch.ts'))) as { selectSwitches: typeof selectSwitches };
+      writeFileSync(target, src.replace(from, 'if (true) continue;'));
+      const mod = (await import(path)) as { selectSwitches: typeof selectSwitches };
       const swMut = mod.selectSwitches(s.map, targets, s.times, s.duration, s.slots, { ...s.opts, handOffsets });
       console.log(`  mutant "#187 Rule 3 (no heldBehindOnSwitch)": forearm_r_back at frame 18 = ${swMut.shown.get('forearm_r_back')![18]}`);
       expect(swMut.shown.get('forearm_r_back')![18]).toBe('K4_r');

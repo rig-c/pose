@@ -135,12 +135,13 @@ describe('#280: a frontal walk — support from the ankle\'s vertical speed', ()
     const d = mkdtempSync(join(MUTANTS, 'm280-'));
     try {
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
-      const path = join(d, 'src', 'legs-support-frontal.ts');
-      const src = readFileSync(path, 'utf8');
+      const path = join(d, 'src', 'legs.ts');
+      const target = join(d, 'src', 'legs-support-frontal.ts');
+      const src = readFileSync(target, 'utf8');
       const from = 'const frontal = strideInDepth && sig.read > 0 && sig.contradict.length > FRONTAL_DISAGREE * sig.read;';
       expect(src.split(from)).toHaveLength(2);
-      writeFileSync(path, src.replace(from, 'const frontal = false;'));
-      const m = (await import(join(d, 'src', 'legs.ts'))) as { supportsOf: typeof supportsOf };
+      writeFileSync(target, src.replace(from, 'const frontal = false;'));
+      const m = (await import(path)) as { supportsOf: typeof supportsOf };
       const { ankle, hip, table } = frontalWalk();
       const feet = m.supportsOf(ankle, hip, times, secondsOf, true);
       const wrong = table.map((t, i) => (agrees(feet.support[i] ?? null, t) ? -1 : i)).filter((i) => i >= 0);

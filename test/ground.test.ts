@@ -105,11 +105,12 @@ async function mutant(from: string, to: string): Promise<{ supportsOf: typeof su
   mkdirSync(MUTANTS, { recursive: true });
   const dir = mkdtempSync(join(MUTANTS, 'm379-'));
   cpSync(join(ROOT, 'src'), join(dir, 'src'), { recursive: true });
-  const path = join(dir, 'src', 'legs-support-frontal.ts');
-  const src = readFileSync(path, 'utf8');
+  const path = join(dir, 'src', 'legs.ts');
+  const target = join(dir, 'src', 'legs-support-frontal.ts');
+  const src = readFileSync(target, 'utf8');
   expect(src.split(from)).toHaveLength(2);
-  writeFileSync(path, src.replace(from, to));
-  const m = (await import(join(dir, 'src', 'legs.ts'))) as { supportsOf: typeof supportsOf };
+  writeFileSync(target, src.replace(from, to));
+  const m = (await import(path)) as { supportsOf: typeof supportsOf };
   return { supportsOf: m.supportsOf, dir };
 }
 

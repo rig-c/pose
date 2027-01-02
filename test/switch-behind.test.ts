@@ -30,12 +30,13 @@ describe('#162: between two behind-the-torso sets, an arm that leaves tolerance 
     const d = mkdtempSync(join(MUTANTS, 'm-'));
     try {
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
-      const path = join(d, 'src', 'switch-bridge-gesture.ts');
-      const src = readFileSync(path, 'utf8');
+      const path = join(d, 'src', 'switch.ts');
+      const target = join(d, 'src', 'switch-bridge-gesture.ts');
+      const src = readFileSync(target, 'utf8');
       const from = 'if (!frontNear) for (const cn of chains) for (let i = g0; i <= g1; i++) cPick.get(cn)![i] = set0;\n    } else {';
       expect(src.split(from)).toHaveLength(2);
-      writeFileSync(path, src.replace(from, 'if (!frontNear) for (const cn of chains) for (let i = g0; i <= g1; i++) cPick.get(cn)![i] = set0;\n    } else if (false) {'));
-      const m = (await import(join(d, 'src', 'switch.ts'))) as { selectSwitches: typeof selectSwitches };
+      writeFileSync(target, src.replace(from, 'if (!frontNear) for (const cn of chains) for (let i = g0; i <= g1; i++) cPick.get(cn)![i] = set0;\n    } else if (false) {'));
+      const m = (await import(path)) as { selectSwitches: typeof selectSwitches };
       const s = behindToBehindSweep();
       const sw = m.selectSwitches(s.map, s.targets, s.times, s.duration, s.slots, s.opts);
       const frontFrames = sw.shown.get('forearm_l')!.map((v, i) => (v === 'forearm_l' ? i : -1)).filter((i) => i >= 0);

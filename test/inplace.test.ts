@@ -125,12 +125,13 @@ describe('#92: --plant-feet under travel "in-place"', () => {
     const d = mkdtempSync(join(MUTANTS, 'm-'));
     try {
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
-      const path = join(d, 'src', 'legs-hip-place.ts');
-      const src = readFileSync(path, 'utf8');
+      const path = join(d, 'src', 'legs.ts');
+      const target = join(d, 'src', 'legs-hip-place.ts');
+      const src = readFileSync(target, 'utf8');
       const from = 'const dx = follow === undefined ? 0 : follow(i, mode.side) - follow(mode.from, mode.side);';
       expect(src.split(from)).toHaveLength(2);
-      writeFileSync(path, src.replace(from, 'const dx = 0;'));
-      const m = (await import(join(d, 'src', 'legs.ts'))) as { plantHip: typeof plantHip };
+      writeFileSync(target, src.replace(from, 'const dx = 0;'));
+      const m = (await import(path)) as { plantHip: typeof plantHip };
       const g = gait(2);
       const feet = supportsOf(g.ankle, g.hip, times, secondsOf, true);
       const p = plant(g, feet, true, m.plantHip);
@@ -209,17 +210,18 @@ describe('#92: --plant-feet under travel "in-place"', () => {
     const d = mkdtempSync(join(MUTANTS, 'm224-'));
     try {
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
-      const path = join(d, 'src', 'legs-hip-place.ts');
-      const src = readFileSync(path, 'utf8');
+      const path = join(d, 'src', 'legs.ts');
+      const target = join(d, 'src', 'legs-hip-place.ts');
+      const src = readFileSync(target, 'utf8');
       const target1 = 'if (supports !== undefined && supports.length > 0)';
       const target2 = 'if (follow !== undefined && n > 1 && (feet.support[n - 1] ?? null) === null && (tracked[n - 1] ?? null) === null)';
       expect(src.split(target1)).toHaveLength(2);
       expect(src.split(target2)).toHaveLength(2);
       writeFileSync(
-        path,
+        target,
         src.replace(target1, 'if (false && supports !== undefined && supports.length > 0)').replace(target2, 'if (false && follow !== undefined)'),
       );
-      const m = (await import(join(d, 'src', 'legs.ts'))) as { plantHip: typeof plantHip };
+      const m = (await import(path)) as { plantHip: typeof plantHip };
       const mut = runCheck(m.plantHip);
       console.log(`  #224 run-a loop position diff: ${mut.maxLoopDiffL.toFixed(4)} L (mutant) -> ${fixed.maxLoopDiffL.toFixed(4)} L (fixed)`);
       expect(mut.maxLoopDiffL).toBeGreaterThan(0.01);
