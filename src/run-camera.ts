@@ -1,14 +1,31 @@
 import { writeFileSync } from 'node:fs';
 import type { CameraFrame, PoseSequence } from './pose.ts';
+import { Refusal } from './problems.ts';
 import type { Retarget } from './retarget.ts';
 import type { RigInput } from './rigc.ts';
 import type { RetargetArgs } from './run-types.ts';
 
+export function assertFiniteCameraScale(camera: string, figureFrames: ReadonlyArray<{ s: number }>, seqCamera?: ReadonlyArray<{ s?: number }>): void {
+  for (let i = 0; i < figureFrames.length; i++) {
+    const figureS = figureFrames[i]!.s;
+    const cameraScale = seqCamera?.[i]?.s ?? 1;
+    const videoScale = figureS * cameraScale;
+    if (!Number.isFinite(videoScale)) {
+      throw new Refusal([{ code: 'POSE_CAMERA', text: `--camera ${camera} frame ${i}: videoS is ${videoScale} (figure scale ${figureS} × camera scale ${cameraScale}); expected a finite product` }]);
+    }
+  }
+}
+
 export function writeCamera(a: RetargetArgs, input: RigInput, seq: PoseSequence, r: Retarget) {
   if (a.camera !== undefined) {
-    const ss = r.figureScale.frames.map((x) => x.s);
-    const minS = ss.length === 0 ? 1 : Math.min(...ss);
-    const maxS = ss.length === 0 ? 1 : Math.max(...ss);
+    const frames = r.figureScale.frames;
+    let minS = frames.length === 0 ? 1 : frames[0]!.s;
+    let maxS = minS;
+    for (let i = 1; i < frames.length; i++) {
+      const s = frames[i]!.s;
+      if (s < minS) minS = s;
+      if (s > maxS) maxS = s;
+    }
     writeFileSync(a.camera, `${JSON.stringify({
       spec: 'rig-pose-camera/1',
       rig: input.name,
