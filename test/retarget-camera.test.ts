@@ -99,7 +99,7 @@ describe('continuous figure scale (#163) and --camera sidecar track (#161)', () 
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const path = join(d, 'src', 'legs.ts');
+      const path = join(d, 'src', 'legs-stance.ts');
       const from = 'export const FIGURE_SCALE_STEP = 0.01;';
       const before = readFileSync(path, 'utf8');
       expect(before.split(from)).toHaveLength(2);

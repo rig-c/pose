@@ -1,3 +1,5 @@
+import { Refusal } from './problems.ts';
+
 /** Consecutive frames whose raw figure height stays within this many pixels over ≥ `FROZEN_MIN_FRAMES` frames hold their span median (`rig-c/pose#163`). */
 export const FROZEN_STEP_PX = 0.5;
 
@@ -17,6 +19,9 @@ function medianOf(xs: readonly number[]): number {
  * heights move by `≤ FROZEN_STEP_PX`) constant at its span median.
  */
 export function projectFigureScale(raw: readonly number[], maxStep: number): number[] {
+  if (!Number.isFinite(maxStep) || maxStep < 0) {
+    throw new Refusal([{ code: 'LEGS_MAP', text: `figure scale maxStep ${maxStep}; projection needs a non-negative finite step` }]);
+  }
   const m = raw.length;
   if (m === 0) return [];
   const u = raw.map((v) => Math.log(Math.max(1e-6, v)));

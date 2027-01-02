@@ -136,10 +136,11 @@ describe('#280: a frontal walk — support from the ankle\'s vertical speed', ()
     try {
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       const path = join(d, 'src', 'legs.ts');
-      const src = readFileSync(path, 'utf8');
+      const target = join(d, 'src', 'legs-support-frontal.ts');
+      const src = readFileSync(target, 'utf8');
       const from = 'const frontal = strideInDepth && sig.read > 0 && sig.contradict.length > FRONTAL_DISAGREE * sig.read;';
       expect(src.split(from)).toHaveLength(2);
-      writeFileSync(path, src.replace(from, 'const frontal = false;'));
+      writeFileSync(target, src.replace(from, 'const frontal = false;'));
       const m = (await import(path)) as { supportsOf: typeof supportsOf };
       const { ankle, hip, table } = frontalWalk();
       const feet = m.supportsOf(ankle, hip, times, secondsOf, true);

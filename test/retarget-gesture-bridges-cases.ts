@@ -246,7 +246,7 @@ export const registerGestureBridges = () => {
 
       // Mutant 1: world-angle bridge interpolation in switch.ts / retarget.ts flips forearm past 160° on frames 8..11.
       {
-        const pSw = join(dM1, 'src', 'switch.ts');
+        const pSw = join(dM1, 'src', 'switch-bridge-gesture.ts');
         const swSrc = readFileSync(pSw, 'utf8');
         const swFrom = 'const parentTg = parentBone !== undefined ? targets.get(parentBone) : undefined;';
         expect(swSrc.split(swFrom)).toHaveLength(2);
@@ -294,7 +294,7 @@ export const registerGestureBridges = () => {
 
       // Mutant 3: syncBridgeClamp omitted in switch.ts and extended-hold forearm alignment omitted in retarget.ts so extended hold on frame 29..31 is not in cClamp/covered.
       {
-        const pSw = join(dM3, 'src', 'switch.ts');
+        const pSw = join(dM3, 'src', 'switch-bridge-gesture.ts');
         const src = readFileSync(pSw, 'utf8');
         const from = 'if (isTightSet(picked, cn)) cClamp.get(cn)![i] = picked;';
         expect(src.split(from)).toHaveLength(2);

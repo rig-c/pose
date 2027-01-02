@@ -117,10 +117,11 @@ describe('#113: --plant-feet reads the support from the lower ankle', () => {
     try {
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       const path = join(d, 'src', 'legs.ts');
-      const src = readFileSync(path, 'utf8');
+      const target = join(d, 'src', 'legs-support-choose.ts');
+      const src = readFileSync(target, 'utf8');
       const from = 'const { feet, released } = readSupports(ankle, hip, times, secondsOf, false, true);';
       expect(src.split(from)).toHaveLength(2);
-      writeFileSync(path, src.replace(from, 'const { feet, released } = readSupports(ankle, hip, times, secondsOf, false, false);'));
+      writeFileSync(target, src.replace(from, 'const { feet, released } = readSupports(ankle, hip, times, secondsOf, false, false);'));
       const m = (await import(path)) as { supportsOf: typeof supportsOf };
       const a = stepUnderLift();
       const feet = m.supportsOf(a, hips, times, secondsOf, false, true);
@@ -157,10 +158,11 @@ describe('#113: --plant-feet reads the support from the lower ankle', () => {
     try {
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       const path = join(d, 'src', 'legs.ts');
-      const src = readFileSync(path, 'utf8');
+      const target = join(d, 'src', 'legs-hip-place.ts');
+      const src = readFileSync(target, 'utf8');
       const from = 'const tr = s === null ? (tracked[i] ?? null) : null;';
       expect(src.split(from)).toHaveLength(2);
-      writeFileSync(path, src.replace(from, 'const tr = null;'));
+      writeFileSync(target, src.replace(from, 'const tr = null;'));
       const m = (await import(path)) as { plantHip: typeof plantHip };
       const mp = m.plantHip(feet, offset, travel, [0, 0], undefined, undefined, track);
       const mutFootY = mp.hip[10]![1] + offset(10, 'r')[1];

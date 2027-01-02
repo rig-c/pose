@@ -199,7 +199,8 @@ describe('#369: a frontal run with two flights a stride plants the lower foot', 
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
       const path = join(d, 'src', 'legs.ts');
-      const src = readFileSync(path, 'utf8');
+      const target = join(d, 'src', 'legs-support-frontal.ts');
+      const src = readFileSync(target, 'utf8');
       const edits: Array<[string, string]> = [
         ['(withGround(s, i) || withGround(s, i + 1)) && !aloft(s, i)', 'withGround(s, i) || withGround(s, i + 1)'],
       ];
@@ -208,7 +209,7 @@ describe('#369: a frontal run with two flights a stride plants the lower foot', 
         expect(text.split(from)).toHaveLength(2);
         text = text.replace(from, to);
       }
-      writeFileSync(path, text);
+      writeFileSync(target, text);
       const m = (await import(path)) as { supportsOf: typeof supportsOf };
       const c = run();
       const feet = m.supportsOf({ r: series(c, 'r_ankle'), l: series(c, 'l_ankle') }, { r: series(c, 'r_hip'), l: series(c, 'l_hip') }, c.map((_, i) => i / FPS), (x) => (x[1] - x[0] + 1) / FPS, true, false);

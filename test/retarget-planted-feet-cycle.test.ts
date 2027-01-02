@@ -202,7 +202,7 @@ describe('#285: an in-place run under --plant-feet --leg-scale — the planted h
       },
       {
         name: 'the heights not closed',
-        file: 'legs.ts',
+        file: 'legs-hip-place.ts',
         from: 'const heights = follow === undefined ? (read as number[]) : closeHeights(read as number[], feet.supports);',
         to: 'const heights = read as number[];',
         extra: [],

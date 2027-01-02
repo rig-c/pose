@@ -209,7 +209,7 @@ describe('leg-scale (#153): respect noScale and noScaleOrReflection inheritance 
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const path = join(d, 'src', 'legs.ts');
+      const path = join(d, 'src', 'legs-path.ts');
       const from = "const noScale = rb.inherit === 'noScale' || rb.inherit === 'noScaleOrReflection' ? rb.inherit : null;";
       const before = readFileSync(path, 'utf8');
       expect(before.split(from)).toHaveLength(2);

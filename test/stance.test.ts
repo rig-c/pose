@@ -78,12 +78,13 @@ describe('#87: --stance with hysteresis, and a run shorter than 0.1 s absorbed',
     try {
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       const path = join(d, 'src', 'legs.ts');
-      let src = readFileSync(path, 'utf8');
+      const target = join(d, 'src', 'legs-stance.ts');
+      let src = readFileSync(target, 'utf8');
       for (const [from, to] of [['export const STANCE_RELEASE = 0.8;', 'export const STANCE_RELEASE = 1;'], ['export const STANCE_MIN_SECONDS = 0.1;', 'export const STANCE_MIN_SECONDS = 0;']] as const) {
         expect(src.split(from)).toHaveLength(2);
         src = src.replace(from, to);
       }
-      writeFileSync(path, src);
+      writeFileSync(target, src);
       const m = (await import(path)) as { stanceOf: StanceOf };
       const hover = states(run(HOVER, m.stanceOf));
       console.log(`  mutant "no hysteresis, no absorption": ${hover.length} runs over the hover (${hover.slice(0, 4).map((x) => x.join(' ')).join(', ')}, …)`);
@@ -162,10 +163,11 @@ describe('#95: --stance\'s stretch bound from the leg\'s own range', () => {
     try {
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       const path = join(d, 'src', 'legs.ts');
-      const src = readFileSync(path, 'utf8');
+      const target = join(d, 'src', 'legs-stance.ts');
+      const src = readFileSync(target, 'utf8');
       const from = 'Math.min(STANCE_BOUNDS[0], l / straight)';
       expect(src.split(from)).toHaveLength(2);
-      writeFileSync(path, src.replace(from, 'STANCE_BOUNDS[0]'));
+      writeFileSync(target, src.replace(from, 'STANCE_BOUNDS[0]'));
       const m = (await import(path)) as { stanceOf: StanceOf; stanceRangeOf: StanceRangeOf };
       const st = folding(0.5, m.stanceRangeOf, m.stanceOf);
       console.log(`  mutant "the fixed bound": the folded frames keyed k ${st.stretch[35]!.k}, ${st.over.length} run(s) past the bounds`);
@@ -233,12 +235,13 @@ describe('#114: --stance\'s tolerance is a distance', () => {
     try {
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       const path = join(d, 'src', 'legs.ts');
-      let src = readFileSync(path, 'utf8');
+      const target = join(d, 'src', 'legs-stance.ts');
+      let src = readFileSync(target, 'utf8');
       for (const [from, to, count] of [['Math.abs(r0.height) <= tolerance', 'r0.height <= tolerance', 1], ['Math.abs(read[k]!.height)', 'read[k]!.height', 2]] as const) {
         expect(src.split(from)).toHaveLength(count + 1);
         src = src.split(from).join(to);
       }
-      writeFileSync(path, src);
+      writeFileSync(target, src);
       const m = (await import(path)) as { stanceOf: StanceOf };
       const st = run(DROP(-0.5), m.stanceOf);
       console.log(`  mutant "the signed gap": the ankle 0.5 below read ${states(st).map((x) => x.join(' ')).join(', ')}; frame 15 keyed ${JSON.stringify(st.stretch[15])}`);

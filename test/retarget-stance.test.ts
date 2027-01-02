@@ -200,7 +200,7 @@ describe('#237: --stance and --leg-scale name their unit, and LEG-SCALE and STAN
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const path = join(d, 'src', 'legs.ts');
+      const path = join(d, 'src', 'legs-path.ts');
       const from = 'const scale = ratio.map((r) => Math.min(Math.max(r, limits[0]), limits[1]));';
       const before = readFileSync(path, 'utf8');
       expect(before.split(from)).toHaveLength(2);
