@@ -53,7 +53,10 @@ export function readClothForFit(
   }
   const fpsRef = referenceRate(dts, 24, where);
   const declaredFps = Object.hasOwn(raw, 'fps') ? raw.fps : undefined;
-  const fpsRaw = typeof declaredFps === 'number' && Number.isFinite(declaredFps) && declaredFps > 0
+  if (declaredFps !== undefined && (typeof declaredFps !== 'number' || !Number.isFinite(declaredFps) || declaredFps <= 0)) {
+    throw new Refusal([{ code: 'CLOTH_FIT_WINDOWS', text: `${where}: declared "fps" is ${typeName(declaredFps)} (${String(declaredFps)}); expected a positive finite number` }]);
+  }
+  const fpsRaw = declaredFps !== undefined
     ? declaredFps
     : Number(fpsRef.toFixed(3));
   if (fpsRaw <= 0) {

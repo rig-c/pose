@@ -21,18 +21,22 @@ function foldLongestEdge(xy: readonly number[], triangles: readonly number[], t:
   return most;
 }
 
-/** Largest coordinate magnitude in `xy`. */
+/** Largest coordinate magnitude in `xy` (`Infinity` if any coordinate is non-finite). */
 function foldMagnitude(xy: readonly number[]): number {
   let most = 0;
-  for (const v of xy) most = Math.max(most, Math.abs(v));
+  for (const v of xy) {
+    if (!Number.isFinite(v)) return Infinity;
+    most = Math.max(most, Math.abs(v));
+  }
   return most;
 }
 
-/** Orientation sign (`+1`, `-1`, or `0` when degenerate) of triangle `t` in `xy`. */
+/** Orientation sign (`+1`, `-1`, or `0` when degenerate or non-finite) of triangle `t` in `xy`. */
 function foldOrientation(xy: readonly number[], triangles: readonly number[], t: number, scale: number): -1 | 0 | 1 {
+  if (!Number.isFinite(scale)) return 0;
   const twice = foldCross2(xy, triangles, t);
   const edge = foldLongestEdge(xy, triangles, t);
-  if (edge === 0 || Math.abs(twice) / edge <= DEGENERATE_SHARE * scale) return 0;
+  if (!Number.isFinite(twice) || !Number.isFinite(edge) || edge <= 0 || Math.abs(twice) / edge <= DEGENERATE_SHARE * scale) return 0;
   return twice > 0 ? 1 : -1;
 }
 

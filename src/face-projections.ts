@@ -1,3 +1,5 @@
+import { Refusal } from './problems.ts';
+
 export type Pt = [number, number];
 
 /** Eye and ear offsets in the eye-line basis, held through a collapsed eye chord. */
@@ -50,6 +52,9 @@ export function projectFace(
       const max = 0.5 * (Ar[0] + Al[0]);
       const may = 0.5 * (Ar[1] + Al[1]);
       const da = Math.max(de, (Al[0] - Ar[0]) * ux + (Al[1] - Ar[1]) * uy);
+      if (!Number.isFinite(da)) {
+        throw new Refusal([{ code: 'FACE_AXIS', text: `frame ${i} ear chord projection scale is ${da}, expected a finite projection` }]);
+      }
       xna.push(((max - N[0]) * ux + (may - N[1]) * uy) / da);
       xea.push(((max - mex) * ux + (may - mey) * uy) / da);
       yna.push(((N[0] - max) * vx + (N[1] - may) * vy) / de);
@@ -78,7 +83,13 @@ export function projectBody(
   for (let i = 0; i < n; i++) {
     const rS = rShoulder[i]!;
     const lS = lShoulder[i]!;
-    const s = scale !== null && scale[i] !== undefined && scale[i]! > 1e-6 ? scale[i]! : 1;
+    let s = 1;
+    if (scale !== null && scale[i] !== undefined) {
+      s = scale[i]!;
+      if (!Number.isFinite(s) || !(s > 1e-6)) {
+        throw new Refusal([{ code: 'FACE_AXIS', text: `body scale frame ${i} is ${s}, expected a positive finite scale > 1e-6` }]);
+      }
+    }
     const mS: Pt = [0.5 * (rS[0] + lS[0]), 0.5 * (rS[1] + lS[1])];
     const mH: Pt = hasHips ? [0.5 * (rHip[i]![0] + lHip[i]![0]), 0.5 * (rHip[i]![1] + lHip[i]![1])] : [mS[0], mS[1] + 100];
     const top: Pt = neck !== null && neck[i] !== undefined ? neck[i]! : mS;

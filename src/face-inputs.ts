@@ -72,6 +72,9 @@ export function axisExtrema(raw: readonly number[], axis: FaceAxis) {
       !Number.isFinite(limits[0]) || !Number.isFinite(limits[1])) {
     throw axisRefusal(`bone "${axis.bone}" range is ${limits}, expected two own finite endpoints in degrees`);
   }
+  if (limits[0] > 0 || limits[1] < 0 || limits[0] > limits[1]) {
+    throw axisRefusal(`bone "${axis.bone}" range is [${limits[0]}, ${limits[1]}], expected min ≤ 0 ≤ max in degrees`);
+  }
   let rawMin = Infinity;
   let rawMax = -Infinity;
   for (const [i, x] of raw.entries()) {

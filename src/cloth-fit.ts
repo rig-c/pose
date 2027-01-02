@@ -53,6 +53,10 @@ export function fitSkirtPhysics(
       p.add('CLOTH_FIT_WINDOWS', `${refWhere}: window at index ${i} lacks an explicit ${missing ?? 'string name'}; expected a named time interval`);
       continue;
     }
+    if (w.name.trim() === '') {
+      p.add('CLOTH_FIT_WINDOWS', `${refWhere}: window at index ${i} has a blank name; expected a non-empty name`);
+      continue;
+    }
     if (windowNames.has(w.name)) p.add('CLOTH_FIT_WINDOWS', `${refWhere}: window "${w.name}" occurs twice; each report window needs a unique name`);
     windowNames.add(w.name);
     if (!Number.isFinite(w.from) || !Number.isFinite(w.to) || w.from < 0 || w.to <= w.from) {
@@ -284,6 +288,10 @@ function checkedCandidates(
     }
     if (!Object.hasOwn(entry, 'family')) {
       p.add('CLOTH_FIT_CONSTRAINTS', `${opts.rigWhere}: candidate #${i + 1} lacks its own family value`);
+      continue;
+    }
+    if (entry.family !== 'cone' && entry.family !== 'uniform' && entry.family !== 'taper') {
+      p.add('CLOTH_FIT_CONSTRAINTS', `${opts.rigWhere}: candidate #${i + 1} has family ${JSON.stringify(entry.family)}; expected "cone", "uniform", or "taper"`);
       continue;
     }
     for (const link of links) {

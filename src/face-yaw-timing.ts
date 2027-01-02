@@ -42,12 +42,17 @@ export function yawSpanSeconds(
 }
 
 export function checkYawDeclarations(declared: readonly YawSet[]): void {
+  const seen = new Set<string>();
   for (let i = 0; i < declared.length; i++) {
     const decl = declared[i];
     if (!Object.hasOwn(declared, i) || decl === undefined || decl === null ||
         !Object.hasOwn(decl, 'set') || typeof decl.set !== 'string' || decl.set === '') {
       throw new Refusal([{ code: 'MAP_SET_NAME', text: `yaw set entry ${i} has name ${decl?.set}, expected an own non-empty set name` }]);
     }
+    if (seen.has(decl.set)) {
+      throw new Refusal([{ code: 'MAP_SET_NAME', text: `yaw set "${decl.set}" is declared twice; each yaw set name must be unique` }]);
+    }
+    seen.add(decl.set);
     if (!Object.hasOwn(decl, 'above') || !Number.isFinite(decl.above) || decl.above <= 0) {
       throw new Refusal([{ code: 'MAP_SET_ABOVE', text: `yaw set "${decl.set}" has threshold ${decl.above}, expected an own positive finite value in degrees` }]);
     }

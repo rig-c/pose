@@ -1,6 +1,7 @@
 import { poseRawSetup, type CompiledDocument } from '@rig-c/core/core';
 import { meshSetupSigns } from './cloth-folds.ts';
 import type { discoverSkirtPhysics } from './cloth-physics.ts';
+import { Refusal } from './problems.ts';
 import { wrap } from './retarget.ts';
 
 /** Discovery and the poser both index these records by name. Only declared entries count. */
@@ -57,7 +58,15 @@ export function fitSetup(
   for (const { record } of discovered) {
     const b = setupBones.get(record.bone);
     const parent = b?.parent ? setupBones.get(b.parent) : undefined;
-    setupRelDegByBone.set(record.bone, b === undefined ? 0 : wrap(b.rotationX - (parent?.rotationX ?? 0)));
+    if (b === undefined) {
+      setupRelDegByBone.set(record.bone, 0);
+      continue;
+    }
+    const diffDeg = b.rotationX - (parent?.rotationX ?? 0);
+    if (!Number.isFinite(diffDeg)) {
+      throw new Refusal([{ code: 'CLOTH_GEOMETRY', text: `setup bone "${record.bone}" has non-finite relative rotation ${diffDeg}°` }]);
+    }
+    setupRelDegByBone.set(record.bone, wrap(diffDeg));
   }
   return { setupSignsByAttachment, setupRelDegByBone };
 }
