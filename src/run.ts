@@ -10,20 +10,15 @@ import { dirname, join, resolve } from 'node:path';
 import { shadeLimit } from './depthshade.ts';
 import { trackLabel } from './idle.ts';
 import type { Stance } from './legs.ts';
-import type { JointMap, Rest } from './map.ts';
 import { madeLine } from './outdir.ts';
 import { Refusal } from './problems.ts';
 import { PROVENANCE_FILE } from './provenance.ts';
-import { reduceScale, SCALE_REDUCE, smoothTrunk, type Reduced, type ReduceRow } from './reduce.ts';
-import { reportRenderDomain, writeReport } from './report.ts';
-import type { retarget, ScaleBand, ScaleFit } from './retarget.ts';
+import { writeReport } from './report.ts';
 import { buildInto, gate } from './rigc.ts';
 import { scalePairWarning } from './scalepair.ts';
 import { measureDepthScaleLanding, measureLanding, poseFrames } from './verify.ts';
-import { reductionBoundaries, supportBatches } from './run-boundaries.ts';
 import { replaceBuild } from './run-build.ts';
 import { assertFiniteCameraScale } from './run-camera.ts';
-import { reduceDenseTracks } from './run-dense.ts';
 import { describeFace, describeRun, describeSequence, runLog, segmentClause } from './run-diagnostics.ts';
 import { describeFeet, legBonesOf, shiftText, type StanceUnit } from './run-feet.ts';
 import { gateMotion } from './run-gate.ts';
@@ -33,9 +28,10 @@ import { resolveDrawOrder } from './run-order.ts';
 import { resolvedOptions, writeOutputs } from './run-output.ts';
 import { assertRunPaths, checkGatedPaths, refreshBuildDirs } from './run-paths.ts';
 import { describeRetarget } from './run-readings.ts';
-import { readRender } from './run-render.ts';
+import { reduceTracks } from './run-reduce.ts';
+import { scaleFitLines, shearRemedy } from './run-remedies.ts';
+import { readRender, readRenderDomain } from './run-render.ts';
 import { bodyReport, buildRecord, contactReport, feetReport, orderReport, stanceReport } from './run-report-fields.ts';
-import { indexTracks, reduceScaledTracks } from './run-scaled-tracks.ts';
 import { solvePose } from './run-solve.ts';
 import { formatStance } from './run-stance.ts';
 import { gateLine, summaryLines } from './run-summary.ts';
@@ -61,6 +57,7 @@ export {
   reduceTolerances, unsmoothedLine, type AnkleDrift, type ReduceHeld,
 } from './run-tolerances.ts';
 export type { RetargetArgs, RunResult } from './run-types.ts';
+export { scaleFitLines, shearRemedy } from './run-remedies.ts';
 
 export function runRetarget(a: RetargetArgs, log: (line: string) => void): RunResult {
   if (a.depthShadeChains !== undefined && a.depthShade === undefined) throw new Refusal([{ code: 'DEPTH_SHADE_CHAINS', text: '--depth-shade-chains needs --depth-shade' }]);
@@ -135,28 +132,43 @@ export function runRetarget(a: RetargetArgs, log: (line: string) => void): RunRe
     const support = a.reduce !== undefined && a.reduceKeepPlanted === true && r.feet !== null ? supportFrames(r.feet.supports) : undefined;
     const landings = measureLanding(doc, a.name, map, r, posed, support).map((l) => {
       if (a.reduce === undefined) return l;
+      const requireFiniteTolerance = (value: number, detail: string): number => {
+        if (!Number.isFinite(value)) {
+          throw new Refusal([{ code: 'REDUCE_TOLERANCE', text: `bone "${l.bone}" has non-finite landing tolerance ${detail}` }]);
+        }
+        return value;
+      };
       // #283: a chain's own tolerance is added as the run's is; the sum is rounded only under a per-chain --reduce.
-      if (l.kind === 'angle') return { ...l, tolerance: a.reduceChains === undefined ? l.tolerance + a.reduce : Number((l.tolerance + reduceOf!(l.bone)).toPrecision(12)) };
-      if (l.kind === 'origin' && a.reduceHip !== undefined) return { ...l, tolerance: l.tolerance + a.reduceHip };
+      if (l.kind === 'angle') {
+        const nextTol = a.reduceChains === undefined ? l.tolerance + a.reduce : Number((l.tolerance + reduceOf!(l.bone)).toPrecision(12));
+        return { ...l, tolerance: requireFiniteTolerance(nextTol, `${l.tolerance} + angle reduce`) };
+      }
+      if (l.kind === 'origin' && a.reduceHip !== undefined) {
+        return { ...l, tolerance: requireFiniteTolerance(l.tolerance + a.reduceHip, `${l.tolerance} + ${a.reduceHip}`) };
+      }
       if (l.kind !== 'foot') return l;
       const ankle = l.bone.replace(/:tip$/, '');
       const prior = drift.find((d) => d.bone === l.bone);
       const by = prior?.reduce ?? footReduce(rest, r, ankle, a.reduce, a.reduceHip, a.reduceChains === undefined ? undefined : reduceOf!);
       // #251: on its support frames every mapped bone from the hip down was kept at its target, so only the hip's tolerance moves it.
       const hip = a.reduceHip ?? 0;
+      const totalTol = requireFiniteTolerance(l.tolerance + by, `${l.tolerance} + ${by}`);
       if (prior === undefined) {
         const lb = legBonesOf(map);
         const side = lb?.r.ankle === ankle ? 'r' : lb?.l.ankle === ankle ? 'l' : null;
-        const legs = (u: number) => (side === null || r.rigLeg === null || !Number.isFinite(r.rigLeg[side]) || r.rigLeg[side] <= 0 ? null : u / r.rigLeg[side]);
-        const held = support === undefined ? {} : { support: side === null || support[side].size === 0 ? null : { reduce: hip, units: l.tolerance + hip, legLengths: legs(l.tolerance + hip) } };
+        const legs = (u: number) => {
+          if (side === null || r.rigLeg === null || !Number.isFinite(u) || !Number.isFinite(r.rigLeg[side]) || r.rigLeg[side] <= 0) return null;
+          const q = u / r.rigLeg[side];
+          return Number.isFinite(q) ? q : null;
+        };
+        const heldUnits = support === undefined || side === null || support[side].size === 0 ? null : requireFiniteTolerance(l.tolerance + hip, `${l.tolerance} + ${hip}`);
+        const held = support === undefined ? {} : { support: heldUnits === null ? null : { reduce: hip, units: heldUnits, legLengths: legs(heldUnits) } };
         // #283: under a per-chain --reduce, the tolerance its leg was reduced within.
         const leg = a.reduceChains === undefined ? {} : { legTolerance: legTolerance(rest, r, ankle, reduceOf!) };
-        if (!Number.isFinite(l.tolerance + by)) {
-          throw new Refusal([{ code: 'REDUCE_TOLERANCE', text: `bone "${l.bone}" has non-finite landing tolerance ${l.tolerance} + ${by}` }]);
-        }
-        drift.push({ bone: l.bone, side, plant: l.tolerance, reduce: by, units: l.tolerance + by, legLengths: legs(l.tolerance + by), ...held, ...leg });
+        drift.push({ bone: l.bone, side, plant: l.tolerance, reduce: by, units: l.tolerance + by, legLengths: legs(totalTol), ...held, ...leg });
       }
-      return { ...l, tolerance: l.tolerance + (l.on === 'support' ? hip : by) };
+      const chosen = l.on === 'support' ? requireFiniteTolerance(l.tolerance + hip, `${l.tolerance} + ${hip}`) : totalTol;
+      return { ...l, tolerance: chosen };
     });
     // The dense depth tracks are appended after reduction. Their landings
     // keep their own tolerances regardless of the spelling of a mapped bone.
@@ -243,16 +255,7 @@ export function runRetarget(a: RetargetArgs, log: (line: string) => void): RunRe
         idleKeptOut: idle === null ? null : idle.keptOut,
         merged: fragment.map((tr) => ({ track: trackLabel(tr, groups), keys: tr.keys.length })),
         reduce: reduced === null ? null : { tolerance: a.reduce, ...(a.reduceChains === undefined ? {} : { chains: a.reduceChains }), ...(held.length === 0 ? {} : { held }), ...(reduced.unsmoothed === undefined ? {} : { unsmoothed: reduced.unsmoothed }), hipTolerance: a.reduceHip ?? null, rows: reduced.rows, ankleDrift: drift },
-      }, map, { frameTimes: r.times }, f.meshes !== null && doc.slots.length > 0 ? (() => {
-        const framesPath = join(f.frames, '..', 'frames.json');
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(readFileSync(framesPath, 'utf8'));
-        } catch (err) {
-          throw new Refusal([{ code: 'RENDER_FRAMES', text: `failed to read render frames metadata ${framesPath}: ${err instanceof Error ? err.message : String(err)}` }]);
-        }
-        return reportRenderDomain(parsed, a.name);
-      })() : seamRead.frames === null ? null : reportRenderDomain(seamRead.frames, a.name), {rig:rigSnapshot.identity,map:mapSnapshot.identity,pose:poseSnapshot.identity});
+      }, map, { frameTimes: r.times }, readRenderDomain(f, seamRead.frames, doc.slots.length > 0, a.name), {rig:rigSnapshot.identity,map:mapSnapshot.identity,pose:poseSnapshot.identity});
     checkGatedPaths(inputs, g1.build, doc.pages, f.frames);
     if (a.build !== undefined) {
       // Built again where it will live, not copied: rigc's page paths are relative to the build (#18).
@@ -283,71 +286,6 @@ export function runRetarget(a: RetargetArgs, log: (line: string) => void): RunRe
 }
 
 /**
- * The retarget's rotate tracks (and with a hip tolerance, its translate) thinned
- * in place (#32), on the final keys: the plant, the one floor, the stretches and
- * the in-place closure all live inside `retarget`, so they are done (#94). Kept
- * regardless, per bone: the frames either side of each switch boundary on the
- * chains it changes, and the edges of every FLIP spread, SHORT span and RANGE
- * run on it (the first and last frame the reducer keeps).
- *
- * With `keepPlanted` (#251): every frame of each support span, on every mapped
- * bone from the hip down to that side's ankle — kept frames are keyed at their
- * target, so the planted ankle lands as dense there, but for the hip's own
- * tolerance.
- *
- * With scaled bones (`--leg-scale`, the stretches; #94): a scaled bone's
- * `scalex` is thinned within `SCALE_REDUCE`, and a mapped bone under a scaled
- * bone — keyed through its parent's posed matrix (legs.ts) — is re-solved
- * through its parent as reduced and thinned with its error read as the world
- * aim and length it lands on (`reduceUnderScale`). With none, this is #32's
- * reduction, unchanged.
- */
-function reduceTracks(r: ReturnType<typeof retarget>, map: JointMap, rest: Rest, tolerance: number, hipTolerance: number | undefined, keepPlanted: boolean, tolOf: (bone: string) => number = () => tolerance): Reduced {
-  const n = r.times.length;
-  const { keep, add } = reductionBoundaries(r, map);
-  const mapped = new Set(r.targets.keys());
-  if (keepPlanted && r.feet !== null && r.ankles !== null) {
-    for (const s of r.feet.supports) {
-      for (const frames of supportBatches(s.frames)) {
-        for (let b: string | null = r.ankles.bones[s.side]; b !== null; b = rest.get(b)!.parent) {
-          if (mapped.has(b)) add(b, ...frames);
-          if (b === r.origin?.bone) break;
-        }
-      }
-    }
-  }
-  const tracks = indexTracks(r, rest, mapped);
-  const { rotate, scalex, under } = tracks;
-  // #283: a bone whose chain --reduce names carries its own tolerance; every other takes the run's.
-  const own = (b: string): { tolerance?: number } => (tolOf(b) === tolerance ? {} : { tolerance: tolOf(b) });
-  const { bones, out } = reduceDenseTracks(r, rest, tracks, keep, tolerance, hipTolerance, own);
-  if (scalex.size === 0) return out;
-
-  // #116: smooth the trunk-and-head chain within the stated tolerance while keeping limb landings and jitter within 0.04.
-  const trunkBones = new Set(
-    map.chains
-      .filter((c) => c.bones.length === 1 && !(c.joints.includes('r_hip') && c.joints.includes('l_hip')))
-      .map((c) => c.bones[0]!),
-  );
-  smoothTrunk(r.times, bones, tolerance, out, trunkBones);
-  for (const [bone, keys] of out.rotate) rotate.get(bone)!.keys = keys;
-
-  // #94: the scales of the bones the key formula holds for, then the bones under a scaled bone, parents first.
-  const rows = new Map<string, ReduceRow>();
-  for (const row of out.rows) if (row.kind === 'angle') rows.set(`rotate ${row.bone}`, row);
-  const scaleAt = new Map<string, number[]>();
-  const keepOf = (b: string) => keep.get(b) ?? new Set<number>();
-  for (const [bone, tr] of scalex) {
-    if (under(bone)) continue;
-    const red = reduceScale(r.times, bone, r.scales.get(bone) ?? tr.keys.map((k) => k.v[0]!), keepOf(bone), SCALE_REDUCE);
-    tr.keys = red.keys;
-    scaleAt.set(bone, red.at);
-    rows.set(`scalex ${bone}`, red.row);
-  }
-  return reduceScaledTracks({ r, rest, mapped, tracks, n, tolerance, own, keepOf, out, scaleAt, rows });
-}
-
-/**
  * The STANCE lines (#60): one per run of planted-both, lifted or (#114) below
  * frames, with the tolerance and the stretch keyed; one per run a stretch was
  * capped.
@@ -368,45 +306,4 @@ const spanOf = (x: [number, number]) => (x[0] === x[1] ? `${x[0]}` : `${x[0]}–
 /** rig-c/pose#239: the report's `wrote` line — whether it was the default, and the mtime of the report it replaced. */
 export function reportLine(report: string, byDefault: boolean, previous: Date | null): string {
   return `  wrote ${report} — the run's report (rig-pose-report/1)${byDefault ? ', beside --out by default; name another path with --report' : ''}${previous === null ? '' : `; it replaced the report there last written ${previous.toISOString()}`}`;
-}
-
-/**
- * The SCALE reading's remedy lines (rig-c/pose#240): the scale segment's median
- * against its 95th percentile, the legs' and hips' bands beside the factor (and
- * the line naming a factor outside both), and the hip's travel, pose beside rig.
- */
-export function scaleFitLines(factor: number, f: ScaleFit): string[] {
-  const out: string[] = [];
-  const sg = f.segment;
-  const band = (b: ScaleBand) => `${b.lo.toFixed(5)}–${b.hi.toFixed(5)}`;
-  const within = (w: boolean) => (w ? 'within' : 'outside');
-  const leg = f.leg === null ? 'leg not read (needs both legs)' : `leg ${band(f.leg.band)} (${within(f.leg.within)})`;
-  const hip = f.hip === null ? 'hip not read (needs both legs and both hips)' : `hip ${band(f.hip.band)} (${within(f.hip.within)})`;
-  out.push(`bands, rig ÷ picture at its 95th percentile – median: ${leg}, ${hip}; scale.factor ${factor.toFixed(5)} (within: rig ÷ factor inside the picture's lengths ± 1 px)`);
-  if (f.outside === true) {
-    out.push(`outside both bands: scale.factor ${factor.toFixed(5)} sizes the figure as neither its legs nor its hips do — "translate" "scale" ${sg.joints[0]} → ${sg.joints[1]} is proportioned unlike the rig; a pair on the legs or hips reads inside a band`);
-  }
-  const t = f.travel;
-  const per = (v: { legs: [number, number] | null; hips: [number, number] | null }, k: 0 | 1) => `${v.legs === null ? '' : ` = ${v.legs[k].toFixed(3)} legs`}${v.hips === null ? '' : ` = ${v.hips[k].toFixed(3)} hips`}`;
-  out.push(`hip travel (${t.joint} → bone "${t.bone}"), range: pose x ${t.pose.x.toFixed(2)}px${per(t.pose, 0)}, y ${t.pose.y.toFixed(2)}px${per(t.pose, 1)}; rig x ${t.rig.x.toFixed(2)}${per(t.rig, 0)}, y ${t.rig.y.toFixed(2)}${per(t.rig, 1)}`);
-  return out;
-}
-
-/**
- * The SHEAR line's remedy clause (rig-c/pose#240): where the shear comes from
- * and the rig spec's `inherit` setting that removes it. Nothing on a shear that
- * prints as 0.00°, the line's own precision.
- */
-export function shearRemedy(x: { bone: string; shear: number }, rest: Rest, measured: ReadonlyArray<{ bone: string }>): string {
-  if (x.shear.toFixed(2) === '0.00') return '';
-  const b = rest.get(x.bone);
-  if (b === undefined) return '';
-  const inherit = b.inherit ?? 'normal';
-  const parent = b.parent;
-  const carried = parent !== null && measured.some((m) => m.bone === parent);
-  if (inherit === 'normal' && carried) {
-    return `; it inherits "normal" from scaled "${parent}" — "inherit": "noScale" on bone "${x.bone}" in the rig spec unshears its art and still turns it with "${parent}" ("onlyTranslation" also stops the turn)`;
-  }
-  if (inherit !== 'normal') return `; bone "${x.bone}" inherits "${inherit}", so the shear is not carried from "${parent ?? 'its parent'}"`;
-  return `; its parent ${parent === null ? 'is none' : `"${parent}" is not scaled`}, so the shear is not carried from above`;
 }

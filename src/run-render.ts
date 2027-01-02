@@ -1,6 +1,7 @@
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { Refusal } from './problems.ts';
+import { reportRenderDomain } from './report.ts';
 import { attachmentBones, folds, seamRender } from './rigc.ts';
 import { projectSeams, readSeamDoc, seamLines, type SeamPair } from './seams.ts';
 import { chainsMoving, uncoveredFolds } from './switch.ts';
@@ -91,4 +92,21 @@ function readSeams(decl: { path: string; pairs: SeamPair[] } | null, rig: string
   }
   const projected = projectSeams(decl.pairs, rows, unread);
   return { ...projected, frames, lines: seamLines(projected, fps) };
+}
+
+export function readRenderDomain(f: { meshes: unknown; frames: string }, seamFrames: unknown, hasSlots: boolean, animation: string) {
+  if (f.meshes !== null && hasSlots) {
+    if (f.frames === '') {
+      throw new Refusal([{ code: 'RENDER_FRAMES', text: 'render frames directory is empty; cannot read frames.json' }]);
+    }
+    const framesPath = join(f.frames, '..', 'frames.json');
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(framesPath, 'utf8'));
+    } catch (err) {
+      throw new Refusal([{ code: 'RENDER_FRAMES', text: `failed to read render frames metadata ${framesPath}: ${err instanceof Error ? err.message : String(err)}` }]);
+    }
+    return reportRenderDomain(parsed, animation);
+  }
+  return seamFrames === null ? null : reportRenderDomain(seamFrames, animation);
 }

@@ -113,7 +113,7 @@ describe('trunk smoothing under --reduce (#116): knot and handle smoothing keeps
       cpSync(join(ROOT, 'src'), join(d, 'src'), { recursive: true });
       cpSync(join(ROOT, 'cli.ts'), join(d, 'cli.ts'));
       cpSync(join(ROOT, 'package.json'), join(d, 'package.json'));
-      const path = join(d, 'src', 'run.ts');
+      const path = join(d, 'src', 'run-reduce.ts');
       const from = 'smoothTrunk(r.times, bones, tolerance, out, trunkBones);';
       const before = readFileSync(path, 'utf8');
       expect(before.split(from)).toHaveLength(2);

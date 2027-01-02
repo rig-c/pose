@@ -73,7 +73,7 @@ describe('#47: --leg-scale and --plant-feet', () => {
     }, SLOW);
 
     test('mutant: SCALE without its remedy lines is red on the foreshortened pair', () => {
-      const m = mutant('run.ts', 'export function scaleFitLines(factor: number, f: ScaleFit): string[] {\n  const out: string[] = [];', 'export function scaleFitLines(_factor: number, _f: ScaleFit): string[] {\n  const out: string[] = [];\n  if (out.length === 0) return out;');
+      const m = mutant('run-remedies.ts', 'export function scaleFitLines(factor: number, f: ScaleFit): string[] {\n  const out: string[] = [];', 'export function scaleFitLines(_factor: number, _f: ScaleFit): string[] {\n  const out: string[] = [];\n  if (out.length === 0) return out;');
       try {
         const r = retarget(setup({ pose: trunkPose((i) => (i < 4 ? 1 : 0.7)) }), [], m.cli);
         expect(r.status).toBe(0);
@@ -109,7 +109,7 @@ describe('#47: --leg-scale and --plant-feet', () => {
       expect(fixed.status).toBe(0);
       expect(shearOf(fixed, 'leg_r1')).toMatch(/art sheared up to 0\.00° .* a reading$/);
       // A mutant without the clause is red on the sheared shin.
-      const m = mutant('run.ts', "  if (x.shear.toFixed(2) === '0.00') return '';", "  if (x.shear >= 0) return '';");
+      const m = mutant('run-remedies.ts', "  if (x.shear.toFixed(2) === '0.00') return '';", "  if (x.shear >= 0) return '';");
       try {
         const red = retarget(setup({ pose: bentPose() }), ['--leg-scale', '0.8,1.05'], m.cli);
         expect(red.status).toBe(0);
