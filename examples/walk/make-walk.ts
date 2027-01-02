@@ -49,8 +49,7 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { clean, cleanLine } from '../../src/clean.ts';
 import { readPoseSequence, writePoseSequence } from '../../src/pose.ts';
-
-const FPS = 24;
+import { addPt as add, dir, poseSequenceDoc, type Pt } from './geometry.ts';
 /** One stride, right strike to right strike, in frames; the sequence is exactly one of them. */
 const P = 24;
 const RAD = Math.PI / 180;
@@ -69,11 +68,6 @@ const LEAN = 2;
 const ARM = 10;
 const TRAIL = (2 * Math.PI * 3) / P;
 
-type Pt = [number, number];
-/** A segment of `len` px at `deg` (Spine sense: counter-clockwise, y up), in picture px (y down). */
-const dir = (deg: number, len: number): Pt => [len * Math.cos(deg * RAD), -len * Math.sin(deg * RAD)];
-const add = (a: Pt, b: Pt): Pt => [a[0] + b[0], a[1] + b[1]];
-const r2 = (p: Pt): Pt => [Math.round(p[0] * 100) / 100, Math.round(p[1] * 100) / 100];
 /** A leg's swing weight: sin² φ on its swing half, 0 on its supporting half. */
 const swingOf = (sinPhi: number): number => Math.max(0, sinPhi) ** 2;
 
@@ -138,18 +132,7 @@ export function walkCycle(o?: WalkTilt): WalkFrame[] {
 
 /** The cycle as a rig-pose-sequence/1 document, before clean. */
 export function walkDoc(cycle: WalkFrame[], source = 'examples/walk/make-walk.ts: one 1 s walk cycle in place made from joint angles, no picture'): Record<string, unknown> {
-  const frames = cycle.map((f, i) => {
-    const joints = Object.fromEntries(Object.entries(f.joints).map(([n, p]) => [n, { state: 'observed', at: r2(p), score: 1 }]));
-    return { t: Math.round((i / FPS) * 1e6) / 1e6, people: [{ id: 'a', joints }] };
-  });
-  return {
-    spec: 'rig-pose-sequence/1',
-    space: { units: 'picture-px', origin: 'top-left', y: 'down' },
-    width: 400,
-    height: 600,
-    source,
-    frames,
-  };
+  return poseSequenceDoc(cycle, source);
 }
 
 if (import.meta.main) {
