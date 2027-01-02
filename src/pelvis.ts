@@ -83,9 +83,14 @@ export function withPelvis(seq: PoseSequence, person: string, tilt: ReadonlyArra
       }
     }
   }
+  if (tilt.length !== frames.length) throw new Error(`PELVIS_TRACK: got ${tilt.length} tilts for ${frames.length} frames`);
   for (let i = 0; i < tilt.length; i++) {
-    if (!Object.hasOwn(tilt, i)) throw new Error(`PELVIS_TRACK: frame ${i} tilt is inherited, expected an explicit reading or null`);
+    if (!Object.hasOwn(tilt, i)) {
+      if (tilt[i] !== undefined) throw new Error(`PELVIS_TRACK: frame ${i} tilt is inherited, expected an explicit reading or null`);
+      throw new Error(`PELVIS_TRACK: frame ${i} tilt is undefined, expected finite degrees or null`);
+    }
     const value = tilt[i]!;
+    if (value !== null && !Number.isFinite(value)) throw new Error(`PELVIS_TRACK: frame ${i} tilt is ${value}, expected finite degrees or null`);
     if (value !== null && (value <= -180 || value > 180)) throw new Error(`PELVIS_TRACK: frame ${i} tilt is ${value}, expected degrees in (-180, 180] or null`);
   }
   return attachTrack(seq, person, tilt, source);
